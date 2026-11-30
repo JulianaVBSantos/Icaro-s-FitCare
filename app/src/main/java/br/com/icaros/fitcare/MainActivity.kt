@@ -381,6 +381,9 @@ fun FitCareApp(
     var voltarVisualizacaoParaPerfil by rememberSaveable {
         mutableStateOf(false)
     }
+    var voltarDetalhesTreinoParaPeriodizacao by rememberSaveable {
+        mutableStateOf(false)
+    }
     var anamneseAtribuidaSelecionadaId by rememberSaveable {
         mutableStateOf<Long?>(null)
     }
@@ -606,6 +609,7 @@ fun FitCareApp(
                                 onVoltar = { tela = AppScreen.PerfilAluno },
                                 onVisualizarTreino = { treinoId ->
                                     treinoSelecionadoId = treinoId
+                                    voltarDetalhesTreinoParaPeriodizacao = true
                                     tela = AppScreen.DetalhesTreino
                                 }
                             )
@@ -669,9 +673,15 @@ fun FitCareApp(
                                 treinoRepository = treinoRepository,
                                 repository = repository,
                                 onVoltar = {
-                                    tela = AppScreen.PerfilAluno
+                                    if (voltarDetalhesTreinoParaPeriodizacao) {
+                                        voltarDetalhesTreinoParaPeriodizacao = false
+                                        tela = AppScreen.Periodizacao
+                                    } else {
+                                        tela = AppScreen.PerfilAluno
+                                    }
                                 },
                                 onEditar = { treinoParaEditar ->
+                                    voltarDetalhesTreinoParaPeriodizacao = false
                                     alunoSelecionadoId = treinoParaEditar.alunoId
                                     treinoSelecionadoId = treinoParaEditar.id
                                     registrarNovoTreino = false

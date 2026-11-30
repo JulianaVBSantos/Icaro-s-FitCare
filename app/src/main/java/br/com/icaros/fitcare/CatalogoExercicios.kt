@@ -794,9 +794,54 @@ object CatalogoExerciciosStorage {
             mutableSetOf<String>()
         }
         atuais.add(limpo)
-        val novoArr = JSONArray()
-        atuais.forEach { novoArr.put(it) }
-        prefs.edit().putString("personalizados", novoArr.toString()).apply()
+
+        val jsonOcultos = prefs.getString("ocultos", "[]") ?: "[]"
+        val ocultos = try {
+            val arr = JSONArray(jsonOcultos)
+            (0 until arr.length()).mapNotNull { idx ->
+                arr.optString(idx).takeIf { s -> s.isNotBlank() }
+            }.toMutableSet()
+        } catch (_: Exception) {
+            mutableSetOf()
+        }
+        ocultos.removeAll { it.equals(limpo, ignoreCase = true) }
+
+        prefs.edit()
+            .putString("personalizados", JSONArray(atuais.toList()).toString())
+            .putString("ocultos", JSONArray(ocultos.toList()).toString())
+            .apply()
+    }
+
+    fun excluirExercicio(context: Context, nomeExercicio: String) {
+        val limpo = nomeExercicio.trim()
+        if (limpo.isBlank()) return
+        val prefs =
+            context.getSharedPreferences("fitcare_catalogo_exercicios", Context.MODE_PRIVATE)
+
+        val jsonPers = prefs.getString("personalizados", "[]") ?: "[]"
+        val personalizados = try {
+            val arr = JSONArray(jsonPers)
+            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+                .toMutableSet()
+        } catch (_: Exception) {
+            mutableSetOf()
+        }
+        personalizados.removeAll { it.equals(limpo, ignoreCase = true) }
+
+        val jsonOcultos = prefs.getString("ocultos", "[]") ?: "[]"
+        val ocultos = try {
+            val arr = JSONArray(jsonOcultos)
+            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+                .toMutableSet()
+        } catch (_: Exception) {
+            mutableSetOf()
+        }
+        ocultos.add(limpo.lowercase())
+
+        prefs.edit()
+            .putString("personalizados", JSONArray(personalizados.toList()).toString())
+            .putString("ocultos", JSONArray(ocultos.toList()).toString())
+            .apply()
     }
 }
 
@@ -968,7 +1013,8 @@ fun DialogoCatalogoExercicios(
                                     context,
                                     novoPersonalizado
                                 )
-                                listaCatalogo = CatalogoExerciciosStorage.listarTodosItens(context)
+                                listaCatalogo =
+                                    CatalogoExerciciosStorage.listarTodosItens(context)
                                 val criado = listaCatalogo.firstOrNull {
                                     it.nome.equals(novoPersonalizado.trim(), ignoreCase = true)
                                 }
@@ -1008,6 +1054,7 @@ fun TelaGerenciarExercicios(
         )
     }
     var exercicioEditando by remember { mutableStateOf<ItemCatalogoExercicio?>(null) }
+    var exercicioExcluindo by remember { mutableStateOf<ItemCatalogoExercicio?>(null) }
     var urlVideoInput by remember { mutableStateOf("") }
     var categoriaEditandoInput by remember { mutableStateOf("") }
     var nomeEditandoInput by remember { mutableStateOf("") }
@@ -1023,7 +1070,8 @@ fun TelaGerenciarExercicios(
             try {
                 val pastaVideos = java.io.File(context.filesDir, "videos_catalogo")
                 if (!pastaVideos.exists()) pastaVideos.mkdirs()
-                val destino = java.io.File(pastaVideos, "${System.currentTimeMillis()}_video.mp4")
+                val destino =
+                    java.io.File(pastaVideos, "${System.currentTimeMillis()}_video.mp4")
                 context.contentResolver.openInputStream(uri)?.use { entrada ->
                     destino.outputStream().use { saida -> entrada.copyTo(saida) }
                 }
@@ -1052,8 +1100,10 @@ fun TelaGerenciarExercicios(
         }
     }
 
-    val totalComVideo = remember(listaCatalogo) { listaCatalogo.count { it.videoUrl.isNotBlank() } }
-    val totalSemVideo = remember(listaCatalogo) { listaCatalogo.count { it.videoUrl.isBlank() } }
+    val totalComVideo =
+        remember(listaCatalogo) { listaCatalogo.count { it.videoUrl.isNotBlank() } }
+    val totalSemVideo =
+        remember(listaCatalogo) { listaCatalogo.count { it.videoUrl.isBlank() } }
 
     Column(
         modifier = Modifier
@@ -1171,21 +1221,39 @@ fun TelaGerenciarExercicios(
                                     }
                                 )
                                 Spacer(modifier = Modifier.height(8.dp))
-                                OutlinedButton(
-                                    onClick = {
-                                        exercicioEditando = item
-                                        nomeEditandoInput = item.nome
-                                        categoriaEditandoInput = item.grupo
-                                        urlVideoInput = item.videoUrl
-                                        erroUrl = ""
-                                    },
-                                    contentPadding = PaddingValues(
-                                        horizontal = 14.dp,
-                                        vertical = 4.dp
-                                    ),
-                                    modifier = Modifier.height(34.dp)
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
                                 ) {
-                                    Text("Editar exercício", fontSize = 12.sp)
+                                    OutlinedButton(
+                                        onClick = {
+                                            exercicioEditando = item
+                                            nomeEditandoInput = item.nome
+                                            categoriaEditandoInput = item.grupo
+                                            urlVideoInput = item.videoUrl
+                                            erroUrl = ""
+                                        },
+                                        contentPadding = PaddingValues(
+                                            horizontal = 12.dp,
+                                            vertical = 4.dp
+                                        ),
+                                        modifier = Modifier.height(34.dp)
+                                    ) {
+                                        Text("Editar", fontSize = 12.sp)
+                                    }
+                                    OutlinedButton(
+                                        onClick = { exercicioExcluindo = item },
+                                        contentPadding = PaddingValues(
+                                            horizontal = 12.dp,
+                                            vertical = 4.dp
+                                        ),
+                                        modifier = Modifier.height(34.dp),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            contentColor = MaterialTheme.colorScheme.error
+                                        )
+                                    ) {
+                                        Text("Excluir", fontSize = 12.sp)
+                                    }
                                 }
                             }
                             if (temVideo) {
@@ -1227,7 +1295,13 @@ fun TelaGerenciarExercicios(
     exercicioEditando?.let { exAlvo ->
         AlertDialog(
             onDismissRequest = { exercicioEditando = null },
-            title = { Text("Editar exercício", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+            title = {
+                Text(
+                    "Editar exercício",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp
+                )
+            },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -1411,6 +1485,49 @@ fun TelaGerenciarExercicios(
             },
             dismissButton = {
                 TextButton(onClick = { mostrarDialogoNovoExercicio = false }) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
+    exercicioExcluindo?.let { exDel ->
+        AlertDialog(
+            onDismissRequest = { exercicioExcluindo = null },
+            title = {
+                Text(
+                    "Excluir exercício",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp
+                )
+            },
+            text = {
+                Text(
+                    text = "Deseja realmente excluir \"${exDel.nome}\" do catálogo de exercícios?",
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        CatalogoExerciciosStorage.excluirExercicio(context, exDel.nome)
+                        listaCatalogo = CatalogoExerciciosStorage.listarTodosItens(context)
+                        exercicioExcluindo = null
+                        android.widget.Toast.makeText(
+                            context,
+                            "Exercício excluído do catálogo.",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                ) {
+                    Text(
+                        "Excluir",
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { exercicioExcluindo = null }) {
                     Text("Cancelar")
                 }
             }

@@ -1,5 +1,8 @@
 package br.com.icaros.fitcare
 
+import androidx.compose.ui.text.style.TextAlign
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.FirebaseFirestore
 import androidx.compose.foundation.horizontalScroll
 import kotlinx.coroutines.tasks.await
 import android.content.Intent
@@ -249,10 +252,52 @@ fun TelaAreaAluno(
     val corTextoSecundario = if (temaEscuro) Color(0xFFA2B5C8) else Color(0xFF526579)
     val corDestaque = if (temaEscuro) Color(0xFF7AB8F5) else Color(0xFF002B5C)
 
-    val idAluno = alunoId ?: SessaoUsuario.usuarioAtual?.alunoId
     val db = remember { FitCareDatabase.getDatabase(context) }
     val treinoDao = remember { db.treinoDao() }
     val periodizacaoDao = remember { db.periodizacaoDao() }
+
+    val emailSalvoAluno = remember {
+        SessaoUsuario.usuarioAtual?.email
+            ?: FirebaseAuth.getInstance().currentUser?.email
+            ?: prefsSessao.getString("email_aluno_logado", "").orEmpty()
+    }
+    var idAlunoResolvido by rememberSaveable {
+        mutableStateOf(
+            (alunoId ?: SessaoUsuario.usuarioAtual?.alunoId ?: prefsSessao.getLong("aluno_id_resolvido", 0L))
+                .takeIf { it > 0L }
+        )
+    }
+    var resolvendoCadastroAluno by remember { mutableStateOf(idAlunoResolvido == null) }
+    val idAluno = idAlunoResolvido
+
+    LaunchedEffect(alunoId, emailSalvoAluno) {
+        resolvendoCadastroAluno = true
+        withContext(Dispatchers.IO) {
+            try {
+                val candidato = alunoId
+                    ?: SessaoUsuario.usuarioAtual?.alunoId
+                    ?: prefsSessao.getLong("aluno_id_resolvido", 0L).takeIf { it > 0L }
+                if (candidato != null && candidato > 0L) {
+                    idAlunoResolvido = candidato
+                    prefsSessao.edit().putLong("aluno_id_resolvido", candidato).apply()
+                    if (emailSalvoAluno.isNotBlank()) {
+                        prefsSessao.edit().putString("email_aluno_logado", emailSalvoAluno).apply()
+                    }
+                } else if (emailSalvoAluno.isNotBlank()) {
+                    val ent = db.alunoDao().buscarPorEmail(emailSalvoAluno.trim().lowercase(Locale.ROOT))
+                    if (ent != null) {
+                        idAlunoResolvido = ent.id
+                        prefsSessao.edit()
+                            .putLong("aluno_id_resolvido", ent.id)
+                            .putString("email_aluno_logado", emailSalvoAluno)
+                            .apply()
+                    }
+                }
+            } finally {
+                resolvendoCadastroAluno = false
+            }
+        }
+    }
 
     LaunchedEffect(idAluno) {
         if (idAluno != null && idAluno > 0L) {
@@ -261,7 +306,7 @@ fun TelaAreaAluno(
                     val syncService = FirestoreSyncService(db.usuarioDao(), db)
                     syncService.sincronizarAnamnesesAtribuidasDoAluno()
                     syncService.sincronizarTreinosDoAluno()
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                 }
             }
         }
@@ -312,8 +357,32 @@ fun TelaAreaAluno(
     val macrociclosFlow = remember(idAluno) {
         flowOf(emptyList<MacrocicloEntity>())
     }
-
     val macrociclosAluno by macrociclosFlow.collectAsState(initial = emptyList())
+
+    var dadosPeriodizacaoRemota by remember(idAluno) { mutableStateOf<Map<String, Any>?>(null) }
+    LaunchedEffect(idAluno) {
+        if (idAluno != null && idAluno > 0L) {
+            withContext(Dispatchers.IO) {
+                try {
+                    val alunoEnt = db.alunoDao().buscarPorIdDireto(idAluno)
+                    val fbId = alunoEnt?.firebaseId
+                    if (!fbId.isNullOrBlank()) {
+                        val doc = FirebaseFirestore.getInstance()
+                            .collection("alunos")
+                            .document(fbId)
+                            .collection("periodizacao")
+                            .document("atual")
+                            .get()
+                            .await()
+                        if (doc.exists()) {
+                            dadosPeriodizacaoRemota = doc.data
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
 
     val documentosFlow = remember(idAluno, documentoRepository) {
         if (idAluno != null && idAluno > 0L) documentoRepository.listarDocumentos(idAluno)
@@ -368,7 +437,7 @@ fun TelaAreaAluno(
                 val alunoEnt =
                     db.alunoDao().buscarPorIdDireto(idAluno ?: return@launch) ?: return@launch
                 val fbId = alunoEnt.firebaseId ?: return@launch
-                com.google.firebase.firestore.FirebaseFirestore.getInstance()
+                FirebaseFirestore.getInstance()
                     .collection("alunos")
                     .document(fbId)
                     .collection("eventos_aluno")
@@ -383,16 +452,14 @@ fun TelaAreaAluno(
                         )
                     )
                     .await()
-            } catch (e: Exception) {
+            } catch (_: Exception) {
             }
         }
     }
-
     suspend fun aguardarSalvamentos() {
         salvamentosPendentes.values.toList().forEach { it.join() }
         salvamentosPendentes.clear()
     }
-
     var mostrarNotificacoesAluno by remember { mutableStateOf(false) }
     val prefsNotifAluno = remember {
         context.getSharedPreferences(
@@ -402,17 +469,15 @@ fun TelaAreaAluno(
     }
     var idsLidasAluno by remember {
         mutableStateOf(
-            prefsNotifAluno.getStringSet("lidas_ids", emptySet<String>())?.toSet()
-                ?: emptySet<String>()
+            prefsNotifAluno.getStringSet("lidas_ids", emptySet())?.toSet()
+                ?: emptySet()
         )
     }
-
     fun marcarNotifAlunoComoLida(chave: String) {
         val novo = idsLidasAluno + chave
         idsLidasAluno = novo
         prefsNotifAluno.edit().putStringSet("lidas_ids", novo).apply()
     }
-
     val assinaturaTreinos by produceState(
         initialValue = emptyList<Triple<TreinoEntity, String, String>>(),
         key1 = treinosAluno
@@ -435,13 +500,13 @@ fun TelaAreaAluno(
     }
     val notifAnamnesesAluno = pendentes.map { anam ->
         Triple(
-            "anam_${anam.id}_${anam.status}",
+            "anam${anam.id}${anam.status}",
             "Nova anamnese: ${anam.nomeModelo}",
             "Toque para preencher agora."
         )
     }
     val notifTreinosAluno = assinaturaTreinos.map { (tr, hash, desc) ->
-        Triple("treino_${tr.id}_$hash", "Treino / exercício atualizado: ${tr.nome}", desc)
+        Triple("treino${tr.id}_$hash", "Treino / exercício atualizado: ${tr.nome}", desc)
     }
     val todasNotificacoesAluno = notifAnamnesesAluno + notifTreinosAluno
     val naoLidasAluno = todasNotificacoesAluno.filter { (chave, _, _) -> chave !in idsLidasAluno }
@@ -474,7 +539,7 @@ fun TelaAreaAluno(
             .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
     ) {
-        // CABEÇALHO: Sino à esquerda | Logo ao centro | Tema (Sol/Lua) + Sair à direita
+// CABEÇALHO: Sino à esquerda | Logo ao centro | Tema (Sol/Lua) + Sair à direita
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -512,13 +577,11 @@ fun TelaAreaAluno(
                     }
                 }
             }
-
             LogoFitCarePadrao(
                 modifier = Modifier.align(Alignment.Center),
                 largura = 130.dp,
                 altura = 58.dp
             )
-
             Row(
                 modifier = Modifier.align(Alignment.CenterEnd),
                 verticalAlignment = Alignment.CenterVertically
@@ -537,7 +600,6 @@ fun TelaAreaAluno(
                         modifier = Modifier.size(22.dp)
                     )
                 }
-
                 BotaoSairPadrao(
                     onSair = {
                         scope.launch {
@@ -548,14 +610,12 @@ fun TelaAreaAluno(
                 )
             }
         }
-
         val primeiroNomeAluno = SessaoUsuario.usuarioAtual
             ?.nome
             ?.trim()
             ?.takeIf { it.isNotBlank() && !it.contains("@") }
             ?.substringBefore(" ")
             .orEmpty()
-
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -582,7 +642,6 @@ fun TelaAreaAluno(
                 color = corTextoSecundario
             )
         }
-
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -604,8 +663,16 @@ fun TelaAreaAluno(
                     )
                 }
             }
-
-            if (idAluno == null || idAluno <= 0L) {
+            if (resolvendoCadastroAluno && (idAluno == null || idAluno <= 0L)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(color = corDestaque)
+                }
+            } else if (idAluno == null || idAluno <= 0L) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = Color(0xFFFFEBEE))
@@ -756,7 +823,6 @@ fun TelaAreaAluno(
                                             resposta = respVal
                                         )
                                     }
-
                                     respostaRepository.concluirDoAluno(
                                         alunoId = idAluno,
                                         anamneseId = anamneseSelecionadaId!!
@@ -775,7 +841,6 @@ fun TelaAreaAluno(
                                         } catch (_: Exception) {
                                         }
                                     }
-
                                     AlunoSyncWorker.agendar(context)
                                     anamneseSelecionadaId = null
                                     perguntas = emptyList()
@@ -888,7 +953,6 @@ fun TelaAreaAluno(
                                 corTextoSecundario = corTextoSecundario,
                                 onClick = {
                                     treinoSelecionadoAlunoId = null
-                                    treinoEmExecucao = false
                                     abaAtualAluno = "TREINOS"
                                 }
                             )
@@ -932,22 +996,58 @@ fun TelaAreaAluno(
                                 onClick = { abaAtualAluno = "DOCUMENTOS" }
                             )
                         }
-                        if (macrociclosAluno.isNotEmpty()) {
+                        if (macrociclosAluno.isNotEmpty() || dadosPeriodizacaoRemota != null) {
                             Spacer(modifier = Modifier.height(10.dp))
-                            CartaoMenuAluno(
-                                modifier = Modifier.fillMaxWidth(),
-                                titulo = "Planejamento e Periodização",
-                                subtitulo = "Acompanhe suas fases e semanas de treino",
-                                icone = Icons.Filled.CalendarMonth,
-                                corFundo = corCartao,
-                                corDestaque = corDestaque,
-                                corTextoPrincipal = corTextoPrincipal,
-                                corTextoSecundario = corTextoSecundario,
-                                onClick = { abaAtualAluno = "PERIODIZACAO" }
-                            )
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { abaAtualAluno = "PERIODIZACAO" },
+                                shape = RoundedCornerShape(16.dp),
+                                colors = CardDefaults.cardColors(containerColor = corCartao),
+                                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .background(corDestaque.copy(alpha = 0.15f), RoundedCornerShape(10.dp)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.CalendarMonth,
+                                            contentDescription = "Planejamento e Periodização",
+                                            tint = corDestaque,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Planejamento e Periodização",
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = corTextoPrincipal
+                                        )
+                                        Text(
+                                            text = "Acompanhe suas fases e semanas de treino",
+                                            fontSize = 11.sp,
+                                            color = corTextoSecundario
+                                        )
+                                    }
+                                    Text(
+                                        text = "›",
+                                        fontSize = 22.sp,
+                                        color = corTextoSecundario
+                                    )
+                                }
+                            }
                         }
                     }
-
                     "TREINOS" -> {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -957,7 +1057,6 @@ fun TelaAreaAluno(
                                 onVoltar = {
                                     if (treinoSelecionadoAluno != null) {
                                         treinoSelecionadoAlunoId = null
-                                        treinoEmExecucao = false
                                     } else {
                                         abaAtualAluno = "DASHBOARD"
                                     }
@@ -982,13 +1081,56 @@ fun TelaAreaAluno(
 
                             var mostrarDialogoDorAluno by remember { mutableStateOf(false) }
 
+                            val prefsTreinoAtivo = remember(idAluno) {
+                                context.getSharedPreferences(
+                                    "fitcare_treino_ativo_$idAluno",
+                                    android.content.Context.MODE_PRIVATE
+                                )
+                            }
+                            var inicioTreinoMs by remember(tr.id) {
+                                mutableLongStateOf(prefsTreinoAtivo.getLong("inicio_${tr.id}", 0L))
+                            }
+                            val treinoAtivo = inicioTreinoMs > 0L
+
+                            if (treinoAtivo) {
+                                var segundosPassados by remember(inicioTreinoMs) {
+                                    mutableLongStateOf(
+                                        ((System.currentTimeMillis() - inicioTreinoMs) / 1000L).coerceAtLeast(0L)
+                                    )
+                                }
+                                LaunchedEffect(inicioTreinoMs) {
+                                    while (true) {
+                                        delay(1000L)
+                                        segundosPassados =
+                                            ((System.currentTimeMillis() - inicioTreinoMs) / 1000L).coerceAtLeast(0L)
+                                    }
+                                }
+                                val mins = segundosPassados / 60
+                                val segs = segundosPassados % 60
+                                Text(
+                                    text = String.format(Locale.ROOT, "⏱ Tempo de execução: %02d:%02d", mins, segs),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = corTextoSecundario,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 6.dp),
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+
                             Button(
                                 onClick = {
-                                    if (!treinoEmExecucao) {
+                                    if (!treinoAtivo) {
+                                        val agora = System.currentTimeMillis()
+                                        inicioTreinoMs = agora
+                                        prefsTreinoAtivo.edit().putLong("inicio_${tr.id}", agora).apply()
                                         treinoEmExecucao = true
                                         exerciciosConcluidosSessao.clear()
                                     } else {
                                         registrarTreinoConcluidoHoje(tr.nome)
+                                        inicioTreinoMs = 0L
+                                        prefsTreinoAtivo.edit().remove("inicio_${tr.id}").apply()
                                         treinoEmExecucao = false
                                         Toast.makeText(
                                             context,
@@ -1002,19 +1144,17 @@ fun TelaAreaAluno(
                                     .height(48.dp),
                                 shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (treinoEmExecucao) Color(0xFF36844A) else Color(
-                                        0xFF002B5C
-                                    ),
+                                    containerColor = if (treinoAtivo) Color(0xFF36844A) else Color(0xFF002B5C),
                                     contentColor = Color.White
                                 )
                             ) {
                                 Text(
-                                    text = if (treinoEmExecucao) "✓ FINALIZAR TREINO DE HOJE" else "▶ INICIAR TREINO",
+                                    text = if (treinoAtivo) "✓ FINALIZAR TREINO DE HOJE" else "▶ INICIAR TREINO",
                                     fontWeight = FontWeight.Bold
                                 )
                             }
 
-                            if (treinoEmExecucao) {
+                            if (treinoAtivo) {
                                 Spacer(modifier = Modifier.height(10.dp))
                                 OutlinedButton(
                                     onClick = { mostrarDialogoDorAluno = true },
@@ -1149,7 +1289,7 @@ fun TelaAreaAluno(
                                                         db.alunoDao().buscarPorIdDireto(idAluno)
                                                             ?: return@launch
                                                     val fbId = alunoEnt.firebaseId ?: return@launch
-                                                    com.google.firebase.firestore.FirebaseFirestore.getInstance()
+                                                    FirebaseFirestore.getInstance()
                                                         .collection("alunos")
                                                         .document(fbId)
                                                         .collection("eventos_aluno")
@@ -1177,7 +1317,7 @@ fun TelaAreaAluno(
                                                             Toast.LENGTH_LONG
                                                         ).show()
                                                     }
-                                                } catch (e: Exception) {
+                                                } catch (_: Exception) {
                                                 }
                                             }
                                         }) { Text("Salvar registro") }
@@ -1211,7 +1351,7 @@ fun TelaAreaAluno(
                                     ) {
                                         Column(modifier = Modifier.weight(1f)) {
                                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                                if (treinoEmExecucao) {
+                                                if (treinoAtivo) {
                                                     Checkbox(
                                                         checked = concluido,
                                                         onCheckedChange = {
@@ -1278,9 +1418,12 @@ fun TelaAreaAluno(
                                     onFechar = { videoEmReproducao = null }
                                 )
                             }
-
                             exercicioEditandoCarga?.let { exAlvo ->
-                                var cargaNova by remember(exAlvo) { mutableStateOf(exAlvo.carga) }
+                                var cargaNova by remember(exAlvo) {
+                                    mutableStateOf(
+                                        Regex("[0-9]+([.,][0-9]+)?").find(exAlvo.carga)?.value.orEmpty()
+                                    )
+                                }
                                 var obsNova by remember(exAlvo) { mutableStateOf(exAlvo.observacoes) }
                                 AlertDialog(
                                     onDismissRequest = { exercicioEditandoCarga = null },
@@ -1290,9 +1433,15 @@ fun TelaAreaAluno(
                                             Text(exAlvo.nome, fontWeight = FontWeight.Bold)
                                             OutlinedTextField(
                                                 value = cargaNova,
-                                                onValueChange = { cargaNova = it },
-                                                label = { Text("Carga utilizada (ex.: 20 kg)") },
+                                                onValueChange = { digitado ->
+                                                    val norm = digitado.replace(".", ",")
+                                                    if (norm.matches(Regex("^[0-9]*([,][0-9]{0,2})?$"))) {
+                                                        cargaNova = norm
+                                                    }
+                                                },
+                                                label = { Text("Carga utilizada (kg) — ex.: 25 ou 12,5") },
                                                 singleLine = true,
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                                 modifier = Modifier.fillMaxWidth()
                                             )
                                             OutlinedTextField(
@@ -1307,8 +1456,10 @@ fun TelaAreaAluno(
                                     confirmButton = {
                                         TextButton(onClick = {
                                             scope.launch(Dispatchers.IO) {
+                                                val numLimpo = cargaNova.trim().trimEnd(',')
+                                                val cargaFormatada = if (numLimpo.isNotBlank()) "$numLimpo kg" else ""
                                                 val atualizado = exAlvo.copy(
-                                                    carga = cargaNova.trim(),
+                                                    carga = cargaFormatada,
                                                     observacoes = obsNova.trim()
                                                 )
                                                 treinoDao.atualizarExercicio(atualizado)
@@ -1330,7 +1481,9 @@ fun TelaAreaAluno(
                                                 val atualHist = prefsHist.getString(chaveEx, "").orEmpty()
                                                 val entradas = atualHist.split("|").filter { it.isNotBlank() }.toMutableList()
                                                 val novaEntrada = "$hojeHist:${atualizado.carga.trim()}"
-                                                if (entradas.isEmpty() && exAlvo.carga.isNotBlank() && exAlvo.carga.trim() != atualizado.carga.trim()) { entradas.add("$hojeHist:${exAlvo.carga.trim()}") }
+                                                if (entradas.isEmpty() && exAlvo.carga.isNotBlank() && exAlvo.carga.trim() != atualizado.carga.trim()) {
+                                                    entradas.add("$hojeHist:${exAlvo.carga.trim()}")
+                                                }
                                                 if (entradas.lastOrNull() != novaEntrada) {
                                                     entradas.add(novaEntrada)
                                                 }
@@ -1352,7 +1505,6 @@ fun TelaAreaAluno(
                                                         alunoFirebaseId = alunoAtualHist?.firebaseId
                                                     )
                                                 }
-
                                                 withContext(Dispatchers.Main) {
                                                     exercicioEditandoCarga = null
                                                     Toast.makeText(
@@ -1417,7 +1569,6 @@ fun TelaAreaAluno(
                             }
                         }
                     }
-
                     "ANAMNESES" -> {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1645,7 +1796,6 @@ fun TelaAreaAluno(
                             }
                         }
                     }
-
                     "PERIODIZACAO" -> {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1661,116 +1811,220 @@ fun TelaAreaAluno(
                             )
                         }
                         Spacer(modifier = Modifier.height(12.dp))
-
-                        var dadosPeriodizacaoRemota by remember {
-                            mutableStateOf<Map<String, Any>?>(
-                                null
-                            )
-                        }
-                        LaunchedEffect(idAluno) {
-                            withContext(Dispatchers.IO) {
-                                try {
-                                    val alunoEnt = db.alunoDao().buscarPorIdDireto(idAluno)
-                                    val fbId = alunoEnt?.firebaseId
-                                    if (!fbId.isNullOrBlank()) {
-                                        val doc =
-                                            com.google.firebase.firestore.FirebaseFirestore.getInstance()
-                                                .collection("alunos")
-                                                .document(fbId)
-                                                .collection("periodizacao")
-                                                .document("atual")
-                                                .get()
-                                                .await()
-                                        if (doc.exists()) {
-                                            dadosPeriodizacaoRemota = doc.data
-                                        }
-                                    }
-                                } catch (e: Exception) {
-                                }
-                            }
-                        }
-
                         val remoto = dadosPeriodizacaoRemota
                         if (remoto != null) {
-                            val macroNome = remoto["macroNome"] as? String ?: "Planejamento"
-                            val macroObj = remoto["macroObjetivo"] as? String ?: ""
-                            val ini = remoto["dataInicio"] as? String ?: ""
-                            val fim = remoto["dataFim"] as? String ?: ""
-                            val fases = remoto["fases"] as? List<*> ?: emptyList<Any>()
+                            val macroRemoto = MacrocicloEntity(
+                                id = 1L,
+                                alunoId = idAluno,
+                                nome = remoto["macroNome"] as? String ?: "Planejamento",
+                                objetivo = remoto["macroObjetivo"] as? String ?: "",
+                                dataInicio = remoto["dataInicio"] as? String ?: "",
+                                dataFim = remoto["dataFim"] as? String ?: ""
+                            )
+                            @Suppress("UNCHECKED_CAST")
+                            val fasesRaw = remoto["fases"] as? List<Map<String, Any?>> ?: emptyList()
+                            val mesosRemotos = mutableListOf<MesocicloEntity>()
+                            val microsRemotos = mutableListOf<MicrocicloEntity>()
+                            val sessoesRemotasPorMicro = mutableMapOf<Long, List<SessaoPeriodizacaoEntity>>()
+                            var microIdCounter = 1L
 
+                            fasesRaw.forEachIndexed { idxMeso, fMap ->
+                                val mesoId = (idxMeso + 1).toLong()
+                                mesosRemotos.add(
+                                    MesocicloEntity(
+                                        id = mesoId,
+                                        macrocicloId = 1L,
+                                        nome = fMap["nome"] as? String ?: "",
+                                        foco = fMap["foco"] as? String ?: "",
+                                        dataInicio = fMap["dataInicio"] as? String ?: "",
+                                        dataFim = fMap["dataFim"] as? String ?: "",
+                                        ordem = idxMeso
+                                    )
+                                )
+                                @Suppress("UNCHECKED_CAST")
+                                val microsRaw = fMap["microciclos"] as? List<Map<String, Any?>> ?: emptyList()
+                                microsRaw.forEachIndexed { idxMicro, mMap ->
+                                    val mId = microIdCounter++
+                                    microsRemotos.add(
+                                        MicrocicloEntity(
+                                            id = mId,
+                                            mesocicloId = mesoId,
+                                            nome = mMap["nome"] as? String ?: "",
+                                            objetivoSemanal = mMap["objetivoSemanal"] as? String ?: "",
+                                            dataInicio = mMap["dataInicio"] as? String ?: "",
+                                            dataFim = mMap["dataFim"] as? String ?: "",
+                                            ordem = idxMicro
+                                        )
+                                    )
+                                    @Suppress("UNCHECKED_CAST")
+                                    val sessRaw = mMap["sessoes"] as? List<Map<String, Any?>> ?: emptyList()
+                                    sessoesRemotasPorMicro[mId] = sessRaw.mapIndexed { idxS, sMap ->
+                                        val trNome = sMap["treinoNome"] as? String ?: ""
+                                        val trMatch = treinosAluno.firstOrNull { it.nome.equals(trNome, ignoreCase = true) }
+                                        SessaoPeriodizacaoEntity(
+                                            id = (mId * 100L) + idxS,
+                                            microcicloId = mId,
+                                            treinoId = trMatch?.id,
+                                            diaSemana = sMap["diaSemana"] as? String ?: "SEGUNDA",
+                                            titulo = sMap["titulo"] as? String ?: "",
+                                            observacoes = sMap["observacoes"] as? String ?: "",
+                                            ordem = idxS
+                                        )
+                                    }
+                                }
+                            }
+
+                            CalendarioMacrocicloConsolidado(
+                                macrociclo = macroRemoto,
+                                mesociclos = mesosRemotos,
+                                microciclos = microsRemotos,
+                                treinosAluno = treinosAluno,
+                                modoSomenteLeitura = true,
+                                sessoesExternas = sessoesRemotasPorMicro,
+                                onVisualizarTreino = { trId ->
+                                    treinoSelecionadoAlunoId = trId
+                                    abaAtualAluno = "TREINOS"
+                                }
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            val coresSemanas = listOf(
+                                Color(0xFF2E7D32),
+                                Color(0xFF1565C0),
+                                Color(0xFFEF6C00),
+                                Color(0xFF6A1B9A),
+                                Color(0xFF00838F),
+                                Color(0xFFC62828)
+                            )
                             Card(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(bottom = 12.dp),
+                                modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(14.dp),
                                 colors = CardDefaults.cardColors(containerColor = corCartao)
                             ) {
                                 Column(
                                     modifier = Modifier.padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
                                     Text(
-                                        text = macroNome,
+                                        text = "Painel Semanal • ${macroRemoto.nome}",
+                                        fontSize = 15.sp,
                                         fontWeight = FontWeight.Bold,
-                                        fontSize = 16.sp,
                                         color = corDestaque
                                     )
-                                    if (macroObj.isNotBlank()) {
-                                        Text(
-                                            text = "Objetivo: $macroObj",
-                                            fontSize = 12.sp,
-                                            color = corTextoPrincipal
-                                        )
-                                    }
-                                    Text(
-                                        text = "Período: $ini até $fim",
-                                        fontSize = 12.sp,
-                                        color = corTextoSecundario
-                                    )
-
-                                    fases.forEach { fItem ->
-                                        val fMap = fItem as? Map<*, *> ?: return@forEach
-                                        val fNome = fMap["nome"] as? String ?: ""
-                                        val fFoco = fMap["foco"] as? String ?: ""
-                                        val micros =
-                                            fMap["microciclos"] as? List<*> ?: emptyList<Any>()
-
+                                    mesosRemotos.forEach { meso ->
+                                        val microsDaFase = microsRemotos.filter { it.mesocicloId == meso.id }
                                         Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .background(
-                                                    corCardSecundario,
-                                                    RoundedCornerShape(10.dp)
-                                                )
-                                                .padding(10.dp),
-                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                                .background(corCardSecundario, RoundedCornerShape(12.dp))
+                                                .padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp)
                                         ) {
                                             Text(
-                                                text = "Fase: $fNome" + if (fFoco.isNotBlank()) " ($fFoco)" else "",
+                                                text = "FASE: ${meso.nome.uppercase()}" + if (meso.foco.isNotBlank()) " • ${meso.foco}" else "",
+                                                fontSize = 12.sp,
                                                 fontWeight = FontWeight.Bold,
-                                                fontSize = 13.sp,
-                                                color = corTextoPrincipal
+                                                color = corDestaque
                                             )
-                                            micros.forEach { mItem ->
-                                                val mMap = mItem as? Map<*, *> ?: return@forEach
-                                                val semNum =
-                                                    (mMap["semanaNumero"] as? Number)?.toInt() ?: 1
-                                                val mNome = mMap["nome"] as? String ?: ""
-                                                val mObj = mMap["objetivoSemanal"] as? String ?: ""
-                                                val mIni = mMap["dataInicio"] as? String ?: ""
-                                                val mFim = mMap["dataFim"] as? String ?: ""
-                                                Text(
-                                                    text = "• Semana $semNum ($mNome): $mIni a $mFim" +
-                                                            if (mObj.isNotBlank()) " — $mObj" else "",
-                                                    fontSize = 12.sp,
-                                                    color = corTextoSecundario
-                                                )
+                                            microsDaFase.forEachIndexed { idxMicro, micro ->
+                                                val corBadge = coresSemanas[idxMicro % coresSemanas.size]
+                                                val sessoesDia = sessoesRemotasPorMicro[micro.id].orEmpty()
+                                                Surface(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    color = corCartao
+                                                ) {
+                                                    Column(
+                                                        modifier = Modifier.padding(10.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                                    ) {
+                                                        Row(
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                                            verticalAlignment = Alignment.CenterVertically
+                                                        ) {
+                                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                                Box(
+                                                                    modifier = Modifier
+                                                                        .background(corBadge, RoundedCornerShape(6.dp))
+                                                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                                                ) {
+                                                                    Text(
+                                                                        text = "SEMANA ${idxMicro + 1}",
+                                                                        fontSize = 10.sp,
+                                                                        fontWeight = FontWeight.Bold,
+                                                                        color = Color.White
+                                                                    )
+                                                                }
+                                                                Spacer(modifier = Modifier.width(8.dp))
+                                                                Text(
+                                                                    text = micro.nome,
+                                                                    fontSize = 13.sp,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    color = corTextoPrincipal
+                                                                )
+                                                            }
+                                                            Text(
+                                                                text = "${sessoesDia.size}x/sem",
+                                                                fontSize = 11.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                color = corDestaque
+                                                            )
+                                                        }
+                                                        if (sessoesDia.isNotEmpty()) {
+                                                            Row(
+                                                                modifier = Modifier.fillMaxWidth(),
+                                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                            ) {
+                                                                sessoesDia.forEach { sess ->
+                                                                    val trVinc = treinosAluno.firstOrNull { it.id == sess.treinoId }
+                                                                    Surface(
+                                                                        modifier = Modifier
+                                                                            .weight(1f)
+                                                                            .clickable(enabled = trVinc != null) {
+                                                                                trVinc?.let {
+                                                                                    treinoSelecionadoAlunoId = it.id
+                                                                                    abaAtualAluno = "TREINOS"
+                                                                                }
+                                                                            },
+                                                                        shape = RoundedCornerShape(8.dp),
+                                                                        color = Color(0xFFFFB300).copy(alpha = 0.22f)
+                                                                    ) {
+                                                                        Column(
+                                                                            modifier = Modifier.padding(8.dp),
+                                                                            horizontalAlignment = Alignment.CenterHorizontally
+                                                                        ) {
+                                                                            Text(
+                                                                                text = sess.diaSemana.take(3),
+                                                                                fontSize = 10.sp,
+                                                                                fontWeight = FontWeight.Bold,
+                                                                                color = corTextoPrincipal
+                                                                            )
+                                                                            Text(
+                                                                                text = sess.titulo,
+                                                                                fontSize = 12.sp,
+                                                                                fontWeight = FontWeight.Bold,
+                                                                                color = corDestaque
+                                                                            )
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        if (micro.objetivoSemanal.isNotBlank()) {
+                                                            Text(
+                                                                text = "Variáveis: ${micro.objetivoSemanal}",
+                                                                fontSize = 11.sp,
+                                                                color = corTextoSecundario
+                                                            )
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                        } else if (macrociclosAluno.isEmpty()) {
+                        } else {
                             Card(
                                 modifier = Modifier.fillMaxWidth(),
                                 colors = CardDefaults.cardColors(containerColor = corCartao)
@@ -1833,10 +2087,10 @@ fun TelaAreaAluno(
                                         mostrarNotificacoesAluno = false
                                         if (chave.startsWith("anam_")) {
                                             val idAnam =
-                                                chave.removePrefix("anam_").substringBefore("_")
+                                                chave.removePrefix("anam_").substringBefore("")
                                                     .toLongOrNull()
                                             if (idAnam != null) anamneseSelecionadaId = idAnam
-                                        } else if (chave.startsWith("treino_") && !bloqueadoPorAnamneseObrigatoria) {
+                                        } else if (chave.startsWith("treino") && !bloqueadoPorAnamneseObrigatoria) {
                                             val idTr =
                                                 chave.removePrefix("treino_").substringBefore("_")
                                                     .toLongOrNull()
