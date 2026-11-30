@@ -287,6 +287,16 @@ fun TelaAreaAluno(
         }
     }
 
+    // Histórico de cargas: envia ao professor o que ficou só neste aparelho
+    LaunchedEffect(idAluno) {
+        val idLocal = idAluno ?: return@LaunchedEffect
+        if (idLocal <= 0L) return@LaunchedEffect
+        val fbId = withContext(Dispatchers.IO) {
+            runCatching { db.alunoDao().buscarPorIdDireto(idLocal)?.firebaseId }.getOrNull()
+        }
+        HistoricoCargasAlunoStorage.sincronizarDoFirestore(context, idLocal, fbId)
+    }
+
     val anamnesesFlow = remember(idAluno) {
         if (idAluno != null && idAluno > 0L) anamneseRepository.listarPorAluno(idAluno)
         else flowOf(emptyList())
@@ -425,13 +435,13 @@ fun TelaAreaAluno(
     }
     val notifAnamnesesAluno = pendentes.map { anam ->
         Triple(
-            "anam_${anam.id}${anam.status}",
+            "anam_${anam.id}_${anam.status}",
             "Nova anamnese: ${anam.nomeModelo}",
             "Toque para preencher agora."
         )
     }
     val notifTreinosAluno = assinaturaTreinos.map { (tr, hash, desc) ->
-        Triple("treino$hash", "Treino / exercício atualizado: ${tr.nome}", desc)
+        Triple("treino_${tr.id}_$hash", "Treino / exercício atualizado: ${tr.nome}", desc)
     }
     val todasNotificacoesAluno = notifAnamnesesAluno + notifTreinosAluno
     val naoLidasAluno = todasNotificacoesAluno.filter { (chave, _, _) -> chave !in idsLidasAluno }
@@ -444,7 +454,6 @@ fun TelaAreaAluno(
             mensagemSucesso = ""
             try {
                 perguntas = anamneseRepository.buscarPerguntas(id)
-                    .distinctBy { it.texto.trim().lowercase() }
                 val respostasSalvas = respostaRepository.buscarRespostasDaAnamnese(id)
                 respostas = respostasSalvas.associate { it.perguntaAtribuidaId to it.resposta }
             } catch (e: Exception) {
@@ -1336,6 +1345,13 @@ fun TelaAreaAluno(
                                                     data = hojeHistStr,
                                                     alunoFirebaseId = alunoAtualHist?.firebaseId
                                                 )
+                                                if (!alunoAtualHist?.firebaseId.isNullOrBlank()) {
+                                                    HistoricoCargasAlunoStorage.sincronizarDoFirestore(
+                                                        context = context,
+                                                        alunoId = idAluno,
+                                                        alunoFirebaseId = alunoAtualHist?.firebaseId
+                                                    )
+                                                }
 
                                                 withContext(Dispatchers.Main) {
                                                     exercicioEditandoCarga = null
@@ -1817,10 +1833,10 @@ fun TelaAreaAluno(
                                         mostrarNotificacoesAluno = false
                                         if (chave.startsWith("anam_")) {
                                             val idAnam =
-                                                chave.removePrefix("anam_").substringBefore("")
+                                                chave.removePrefix("anam_").substringBefore("_")
                                                     .toLongOrNull()
                                             if (idAnam != null) anamneseSelecionadaId = idAnam
-                                        } else if (chave.startsWith("treino") && !bloqueadoPorAnamneseObrigatoria) {
+                                        } else if (chave.startsWith("treino_") && !bloqueadoPorAnamneseObrigatoria) {
                                             val idTr =
                                                 chave.removePrefix("treino_").substringBefore("_")
                                                     .toLongOrNull()
@@ -2039,6 +2055,19 @@ private fun SecaoProgressoCargasAluno(
         )
     }
 
+    var historicoPermanente by remember(idAluno) {
+        mutableStateOf(HistoricoCargasAlunoStorage.listarTodosExerciciosComHistorico(context, idAluno))
+    }
+
+    LaunchedEffect(idAluno) {
+        val dbLocal = FitCareDatabase.getDatabase(context)
+        val fbId = withContext(Dispatchers.IO) {
+            runCatching { dbLocal.alunoDao().buscarPorIdDireto(idAluno)?.firebaseId }.getOrNull()
+        }
+        HistoricoCargasAlunoStorage.sincronizarDoFirestore(context, idAluno, fbId)
+        historicoPermanente = HistoricoCargasAlunoStorage.listarTodosExerciciosComHistorico(context, idAluno)
+    }
+
     val todosExercicios by produceState(
         initialValue = emptyList<Pair<String, ExercicioEntity>>(),
         key1 = treinosAluno
@@ -2055,38 +2084,39 @@ private fun SecaoProgressoCargasAluno(
         value = lista
     }
 
-    val seriesPorExercicio = remember(todosExercicios) {
+    val seriesPorExercicio = remember(todosExercicios, historicoPermanente) {
         val hojeStr = SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).format(Date())
-        todosExercicios.distinctBy { it.second.nome.trim().lowercase() }.map { (_, ex) ->
-            val bruto = prefsHist.getString(ex.nome.trim(), "").orEmpty()
-            val pontos = bruto.split("|")
-                .mapNotNull { item ->
-                    val partes = item.split(":")
-                    if (partes.size >= 2) {
-                        val data = partes[0].trim()
-                        val cargaTxt = partes[1].trim()
-                        val valorNum = cargaTxt
-                            .replace(",", ".")
-                            .replace(Regex("[^0-9.]"), "")
-                            .toFloatOrNull()
-                        if (data.isNotBlank() && valorNum != null) {
-                            Triple(data, cargaTxt, valorNum)
-                        } else null
-                    } else null
-                }
-                .toMutableList()
+        val mapaSeries = linkedMapOf<String, Pair<String, MutableList<Triple<String, String, Float>>>>()
 
-            if (pontos.isEmpty() && ex.carga.isNotBlank()) {
+        historicoPermanente.forEach { (nomeEx, registros) ->
+            val pontos = registros.mapNotNull { reg ->
+                val valorNum = reg.carga
+                    .replace(",", ".")
+                    .replace(Regex("[^0-9.]"), "")
+                    .toFloatOrNull()
+                if (reg.data.isNotBlank() && valorNum != null) {
+                    Triple(reg.data, reg.carga, valorNum)
+                } else null
+            }.toMutableList()
+            if (pontos.isNotEmpty()) {
+                mapaSeries[nomeEx.trim().lowercase(Locale.ROOT)] = nomeEx to pontos
+            }
+        }
+
+        todosExercicios.forEach { (_, ex) ->
+            val chave = ex.nome.trim().lowercase(Locale.ROOT)
+            if (chave !in mapaSeries && ex.carga.isNotBlank()) {
                 val valAtual = ex.carga
                     .replace(",", ".")
                     .replace(Regex("[^0-9.]"), "")
                     .toFloatOrNull()
                 if (valAtual != null) {
-                    pontos.add(Triple(hojeStr, ex.carga, valAtual))
+                    mapaSeries[chave] = ex.nome to mutableListOf(Triple(hojeStr, ex.carga, valAtual))
                 }
             }
-            ex.nome to pontos
-        }.filter { it.second.isNotEmpty() }
+        }
+
+        mapaSeries.values.toList()
     }
 
     // Seletor de Abas: Gráficos | Planilha
@@ -2405,7 +2435,7 @@ private fun CampoRespostaAnamnese(
                 OutlinedTextField(
                     value = valor,
                     onValueChange = { novo ->
-                        if (novo.matches(Regex("0-9?"))) onChange(novo)
+                        if (novo.matches(Regex("^[0-9]*([.,][0-9]*)?$"))) onChange(novo)
                     },
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text("Informe um número") },
@@ -2755,6 +2785,17 @@ private fun CampoRespostaAnamnese(
                     valor.substringAfter(":").trimStart()
                 } else ""
 
+                val rotuloDetalhe = when {
+                    tituloLowerCampo.contains("lesão") ||
+                            tituloLowerCampo.contains("lesao") ||
+                            tituloLowerCampo.contains("limitação") ||
+                            tituloLowerCampo.contains("limitacao") ->
+                        "Descreva qual(is) lesão(ões) ou limitação(ões)"
+                    tituloLowerCampo.contains("medicamento") ->
+                        "Descreva qual(is) medicamento(s)"
+                    else -> "Descreva os detalhes"
+                } + if (pergunta.obrigatoria) " *" else ""
+
                 Row(modifier = Modifier.selectableGroup()) {
                     listOf("Sim", "Não").forEach { opcao ->
                         val sel = if (opcao == "Sim") respondeuSim else respondeuNao
@@ -2780,7 +2821,7 @@ private fun CampoRespostaAnamnese(
                         value = detalheSim,
                         onValueChange = { digitado -> onChange("Sim: $digitado") },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("Descreva qual(is) medicamento(s) *") },
+                        label = { Text(rotuloDetalhe) },
                         minLines = 2
                     )
                 }
@@ -2792,9 +2833,7 @@ private fun CampoRespostaAnamnese(
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text("Sua resposta") }
                 )
-
             }
-
         }
     }
 }

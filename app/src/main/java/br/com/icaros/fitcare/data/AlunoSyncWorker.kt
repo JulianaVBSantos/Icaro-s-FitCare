@@ -74,6 +74,8 @@ class AlunoSyncWorker(
                         Log.e(TAG, "Falha ao sincronizar anamneses atribuídas.")
                         return Result.retry()
                     }
+
+                    syncService.sincronizarTreinos()
                 }
 
                 "ALUNO" -> {
@@ -81,6 +83,8 @@ class AlunoSyncWorker(
                         Log.e(TAG, "Falha ao sincronizar anamneses do aluno.")
                         return Result.retry()
                     }
+
+                    syncService.sincronizarTreinosDoAluno()
                 }
 
                 else -> {

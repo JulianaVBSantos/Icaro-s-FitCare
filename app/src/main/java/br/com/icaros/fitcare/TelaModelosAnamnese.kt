@@ -130,10 +130,14 @@ fun TelaModelosAnamnese(
                 )
 
                 withContext(Dispatchers.IO) {
-                    val db = FitCareDatabase.getDatabase(context)
-                    val syncService = FirestoreSyncService(db.usuarioDao(), db)
-                    syncService.sincronizarAnamnesesAtribuidas()
-                    Unit
+                    try {
+                        val db = FitCareDatabase.getDatabase(context)
+                        val sync = FirestoreSyncService(db.usuarioDao(), db)
+                        sync.sincronizarAlunos()
+                        sync.sincronizarAnamnesesAtribuidas()
+                    } catch (e: Exception) {
+                        android.util.Log.e("SyncAnamnese", "Falha ao enviar anamnese para o Firestore", e)
+                    }
                 }
 
                 AlunoSyncWorker.agendar(context)
@@ -596,7 +600,7 @@ fun TelaModelosAnamnese(
                                             color = corTextoPrincipal
                                         )
                                         Text(
-                                            text = "Tipo: ${pergunta.tipoResposta.replace("", " ")}",
+                                            text = "Tipo: ${pergunta.tipoResposta.replace("_", " ")}",
                                             fontSize = 11.sp,
                                             color = corTextoSecundario
                                         )

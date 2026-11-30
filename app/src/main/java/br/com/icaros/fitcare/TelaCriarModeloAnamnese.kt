@@ -105,8 +105,9 @@ private fun perguntasPadrao(): List<PerguntaModeloAnamneseEntity> {
         PerguntaModeloAnamneseEntity(
             modeloId = 0,
             texto = "Com que frequência pratica atividade física?",
-            tipoResposta = "TEXTO",
-            obrigatoria = false,
+            tipoResposta = "MULTIPLA_ESCOLHA",
+            opcoes = JSONArray(listOf("Não pratico atualmente", "1 a 2 vezes por semana", "3 a 4 vezes por semana", "5 ou mais vezes por semana")).toString(),
+            obrigatoria = true,
             ordem = 4
         ),
         PerguntaModeloAnamneseEntity(
@@ -126,7 +127,8 @@ private fun perguntasPadrao(): List<PerguntaModeloAnamneseEntity> {
         PerguntaModeloAnamneseEntity(
             modeloId = 0,
             texto = "Qual é a sua disponibilidade semanal para treinar?",
-            tipoResposta = "TEXTO",
+            tipoResposta = "CHECKBOX",
+            opcoes = JSONArray(listOf("Segunda-feira", "Terça-feira", "Quarta-feira", "Quinta-feira", "Sexta-feira", "Sábado", "Domingo")).toString(),
             obrigatoria = true,
             ordem = 7
         ),

@@ -741,22 +741,27 @@ fun FitCareApp(
                                 onSair = {
                                     val usuarioSaindo = SessaoUsuario.usuarioAtual
                                     val uidSaindo = FirebaseAuth.getInstance().currentUser?.uid
-                                    FcmTokenManager.removerTokenAoSair(
-                                        context,
-                                        usuarioSaindo,
-                                        uidSaindo
-                                    )
-                                    AlunoSyncWorker.cancelarPeriodica(context)
-                                    preferenciasSessao.edit()
-                                        .remove(CHAVE_USUARIO_ID)
-                                        .remove(CHAVE_PERFIL)
-                                        .apply()
-                                    SessaoUsuario.encerrar()
-                                    FirebaseAuth.getInstance().signOut()
-                                    sessaoVersao++
-                                    alunoAutenticado = false
-                                    perfilSelecionado = "ALUNO"
-                                    tela = AppScreen.Login
+                                    scopeGlobal.launch {
+                                        try {
+                                            FcmTokenManager.removerTokenAoSair(
+                                                context,
+                                                usuarioSaindo,
+                                                uidSaindo
+                                            )
+                                        } catch (_: Exception) {
+                                        }
+                                        AlunoSyncWorker.cancelarPeriodica(context)
+                                        preferenciasSessao.edit()
+                                            .remove(CHAVE_USUARIO_ID)
+                                            .remove(CHAVE_PERFIL)
+                                            .apply()
+                                        SessaoUsuario.encerrar()
+                                        FirebaseAuth.getInstance().signOut()
+                                        sessaoVersao++
+                                        alunoAutenticado = false
+                                        perfilSelecionado = "ALUNO" // Use "PROFESSOR" no onSair do TelaDashboard
+                                        tela = AppScreen.Login
+                                    }
                                 }
                             )
                         } else if (perfilSelecionado == null) {
@@ -3596,6 +3601,9 @@ fun TelaAlunos(
     }
 }
 
+// Adesão mínima recomendada antes de trocar a ficha completa do aluno
+private const val LIMITE_ADESAO_TREINO_PERCENTUAL = 80
+
 data class EventoAluno(
     val id: Long,
     val alunoId: Long,
@@ -3865,15 +3873,18 @@ fun TelaPerfilAluno(
                 .collection("anamneses_atribuidas")
                 .addSnapshotListener { snap, err ->
                     if (err != null || snap == null || snap.metadata.hasPendingWrites()) return@addSnapshotListener
+                    val mudouRemoto = snap.documentChanges.any {
+                        it.type != com.google.firebase.firestore.DocumentChange.Type.REMOVED
+                    }
+                    if (!mudouRemoto) return@addSnapshotListener
                     val agora = System.currentTimeMillis()
-                    if (agora - ultimoSyncMs < 3000L) return@addSnapshotListener
+                    if (agora - ultimoSyncMs < 15_000L) return@addSnapshotListener
                     ultimoSyncMs = agora
                     scope.launch(Dispatchers.IO) {
                         try {
                             val db = FitCareDatabase.getDatabase(contextoEventosPerfil)
                             val sync = FirestoreSyncService(db.usuarioDao(), db)
                             sync.sincronizarAnamnesesAtribuidas()
-                            sync.sincronizarLeituraAlunos()
                         } catch (_: Exception) {
                         }
                     }
@@ -3883,6 +3894,7 @@ fun TelaPerfilAluno(
             regSub?.remove()
         }
     }
+
     if (carregando) {
         Column(
             modifier = Modifier
@@ -4502,8 +4514,10 @@ fun TelaPerfilAluno(
                                                             "dd/MM/yyyy",
                                                             Locale("pt", "BR")
                                                         ).format(Date())
-                                                        val agoraMs = System.currentTimeMillis()
-                                                        // 1. Limpa respostas locais e redefine status para PENDENTE
+                                                        val agoraMs = maxOf(
+                                                            System.currentTimeMillis(),
+                                                            avaliacao.updatedAtMillis + 5000L
+                                                        )
                                                         db.respostaAnamneseDao()
                                                             .excluirPorAnamnese(avaliacao.id)
                                                         db.anamneseAtribuidaDao()
@@ -4513,11 +4527,13 @@ fun TelaPerfilAluno(
                                                                 dataEnvio = hojeStr,
                                                                 updatedAtMillis = agoraMs
                                                             )
-                                                        // 2. Limpa respostas remotas e marca como PENDENTE no Firestore
                                                         val alunoFbId = alunoAtual?.firebaseId
+                                                        val profUid =
+                                                            FirebaseAuth.getInstance().currentUser?.uid
                                                         val anamFbId = avaliacao.firestoreId
+                                                            ?.takeIf { it.isNotBlank() }
                                                             ?: "padrao_inicial_$alunoFbId"
-                                                        if (!alunoFbId.isNullOrBlank()) {
+                                                        if (!alunoFbId.isNullOrBlank() && !profUid.isNullOrBlank()) {
                                                             withContext(Dispatchers.IO) {
                                                                 val docAnamRef =
                                                                     FirebaseFirestore.getInstance()
@@ -4531,20 +4547,140 @@ fun TelaPerfilAluno(
                                                                 for (rDoc in respsSnap.documents) {
                                                                     rDoc.reference.delete().await()
                                                                 }
-                                                                docAnamRef.update(
-                                                                    mapOf(
+                                                                val opcoesCond = JSONArray(
+                                                                    listOf(
+                                                                        "Hipertensão",
+                                                                        "Diabetes",
+                                                                        "Dor lombar",
+                                                                        "Dor no joelho",
+                                                                        "Dor no ombro",
+                                                                        "Problema cardíaco",
+                                                                        "Outro"
+                                                                    )
+                                                                ).toString()
+                                                                val opcoesRest = JSONArray(
+                                                                    listOf(
+                                                                        "Evitar exercícios de alto impacto",
+                                                                        "Evitar agachamentos profundos",
+                                                                        "Limitar cargas elevadas",
+                                                                        "Evitar exercícios acima da cabeça",
+                                                                        "Limitar amplitude de movimento",
+                                                                        "Outro"
+                                                                    )
+                                                                ).toString()
+                                                                val opcoesFreq = JSONArray(
+                                                                    listOf(
+                                                                        "Não pratico atualmente",
+                                                                        "1 a 2 vezes por semana",
+                                                                        "3 a 4 vezes por semana",
+                                                                        "5 ou mais vezes por semana"
+                                                                    )
+                                                                ).toString()
+                                                                val opcoesDias = JSONArray(
+                                                                    listOf(
+                                                                        "Segunda-feira",
+                                                                        "Terça-feira",
+                                                                        "Quarta-feira",
+                                                                        "Quinta-feira",
+                                                                        "Sexta-feira",
+                                                                        "Sábado",
+                                                                        "Domingo"
+                                                                    )
+                                                                ).toString()
+
+                                                                val batchReenvio =
+                                                                    FirebaseFirestore.getInstance()
+                                                                        .batch()
+                                                                batchReenvio.set(
+                                                                    docAnamRef,
+                                                                    hashMapOf<String, Any>(
+                                                                        "firestoreId" to anamFbId,
+                                                                        "professorUid" to profUid,
+                                                                        "alunoFirebaseId" to alunoFbId,
+                                                                        "nomeModelo" to "Anamnese Padrão Inicial",
+                                                                        "identificadorExterno" to "PADRAO_OBRIGATORIA",
+                                                                        "excluida" to false,
                                                                         "status" to "PENDENTE",
+                                                                        "dataCriacao" to avaliacao.dataCriacao.ifBlank { hojeStr },
                                                                         "dataEnvio" to hojeStr,
                                                                         "dataInicioResposta" to "",
                                                                         "dataResposta" to "",
                                                                         "updatedAtMillis" to agoraMs
+                                                                    ),
+                                                                    com.google.firebase.firestore.SetOptions.merge()
+                                                                )
+                                                                val listaPergs = listOf(
+                                                                    Triple(
+                                                                        "Qual é o seu principal objetivo com o treinamento?",
+                                                                        "TEXTO",
+                                                                        ""
+                                                                    ),
+                                                                    Triple(
+                                                                        "Condições de saúde ou dores articulares",
+                                                                        "SIM_NAO_CHECKBOX",
+                                                                        opcoesCond
+                                                                    ),
+                                                                    Triple(
+                                                                        "Restrições físicas ou limitações de exercício",
+                                                                        "SIM_NAO_CHECKBOX",
+                                                                        opcoesRest
+                                                                    ),
+                                                                    Triple(
+                                                                        "Você pratica atividade física atualmente?",
+                                                                        "SIM_NAO",
+                                                                        ""
+                                                                    ),
+                                                                    Triple(
+                                                                        "Com que frequência pratica atividade física?",
+                                                                        "MULTIPLA_ESCOLHA",
+                                                                        opcoesFreq
+                                                                    ),
+                                                                    Triple(
+                                                                        "Possui alguma lesão ou limitação física?",
+                                                                        "SIM_NAO_TEXTO",
+                                                                        ""
+                                                                    ),
+                                                                    Triple(
+                                                                        "Utiliza algum medicamento?",
+                                                                        "SIM_NAO_TEXTO",
+                                                                        ""
+                                                                    ),
+                                                                    Triple(
+                                                                        "Qual é a sua disponibilidade semanal para treinar?",
+                                                                        "CHECKBOX",
+                                                                        opcoesDias
+                                                                    ),
+                                                                    Triple(
+                                                                        "Existe alguma informação adicional que gostaria de compartilhar?",
+                                                                        "TEXTO",
+                                                                        ""
                                                                     )
-                                                                ).await()
+                                                                )
+                                                                val obgs =
+                                                                    setOf(0, 1, 2, 3, 4, 5, 7)
+                                                                listaPergs.forEachIndexed { idx, (txt, tp, opc) ->
+                                                                    val pId =
+                                                                        "perg_padrao_${alunoFbId}_$idx"
+                                                                    batchReenvio.set(
+                                                                        docAnamRef.collection("perguntas")
+                                                                            .document(pId),
+                                                                        hashMapOf(
+                                                                            "firestoreId" to pId,
+                                                                            "texto" to txt,
+                                                                            "tipoResposta" to tp,
+                                                                            "opcoes" to opc,
+                                                                            "obrigatoria" to (idx in obgs),
+                                                                            "ordem" to idx
+                                                                        ),
+                                                                        com.google.firebase.firestore.SetOptions.merge()
+                                                                    )
+                                                                }
+                                                                batchReenvio.commit().await()
                                                             }
                                                         }
                                                         Toast.makeText(
                                                             contextoEventosPerfil,
-                                                            "Anamnese Padrão reenviada para o aluno preencher novamente.",
+                                                            "Anamnese Padrão reenviada com todas as 9 perguntas.",
                                                             Toast.LENGTH_LONG
                                                         ).show()
                                                     } catch (e: Exception) {
@@ -8328,7 +8464,8 @@ fun TelaFormularioTreino(
         EventoAlunoStorage(contextoEventos)
     }
 
-    var diasDisponiveisAnamnese by remember(alunoId) { mutableIntStateOf(4) }
+    // null = o aluno ainda não respondeu a disponibilidade (não há meta para comparar)
+    var diasDisponiveisAnamnese by remember(alunoId) { mutableStateOf<Int?>(null) }
 
     LaunchedEffect(alunoId) {
         withContext(Dispatchers.IO) {
@@ -8338,9 +8475,11 @@ fun TelaFormularioTreino(
                 var diasEncontrados: Int? = null
 
                 for (anam in anamneses.sortedByDescending { it.updatedAtMillis }) {
-                    val perguntas = db.perguntaAnamneseAtribuidaDao().listarParaSincronizacao(anam.id)
-                    val respostas = db.respostaAnamneseDao().buscarTodasPorAnamneseDoAluno(anam.id, alunoId)
-                        .associateBy { it.perguntaAtribuidaId }
+                    val perguntas =
+                        db.perguntaAnamneseAtribuidaDao().listarParaSincronizacao(anam.id)
+                    val respostas =
+                        db.respostaAnamneseDao().buscarTodasPorAnamneseDoAluno(anam.id, alunoId)
+                            .associateBy { it.perguntaAtribuidaId }
                     for (perg in perguntas) {
                         val tituloLower = perg.texto.lowercase(Locale.ROOT)
                         if (tituloLower.contains("disponibilidade") ||
@@ -8362,9 +8501,12 @@ fun TelaFormularioTreino(
                                         if (qtdDias > 0) qtdDias else marcados.size
                                     }.getOrNull()
                                 } else {
-                                    val partes = respBruta.split(",").map { it.trim().lowercase(Locale.ROOT) }
+                                    val partes = respBruta.split(",")
+                                        .map { it.trim().lowercase(Locale.ROOT) }
                                     val qtdDias = partes.count { it in diasSemanaValidos }
-                                    if (qtdDias > 0) qtdDias else Regex("[1-7]").find(respBruta)?.value?.toIntOrNull()
+                                    if (qtdDias > 0) qtdDias else Regex("\\b[1-7]\\b").find(
+                                        respBruta
+                                    )?.value?.toIntOrNull()
                                 }
                                 if (qtd != null && qtd in 1..7) {
                                     diasEncontrados = qtd
@@ -8384,25 +8526,48 @@ fun TelaFormularioTreino(
         }
     }
 
-    val recomendacaoFrequencia = remember(alunoId, treinoId, dataInicio, dataFim, diasDisponiveisAnamnese) {
-        val fmt = SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).apply { isLenient = false }
-        val inicioMs = runCatching { fmt.parse(dataInicio.trim())?.time }.getOrNull()
-        if (inicioMs != null) {
+    val recomendacaoFrequencia =
+        remember(alunoId, treinoId, dataInicio, dataFim, diasDisponiveisAnamnese) {
+            val fmt = SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).apply { isLenient = false }
+            val inicioMs = runCatching { fmt.parse(dataInicio.trim())?.time }.getOrNull()
+            // Sem disponibilidade respondida na anamnese não existe meta: não exibe a recomendação
+            val metaSemanal = diasDisponiveisAnamnese?.coerceIn(1, 7)
             val hojeMs = System.currentTimeMillis()
-            val fimMs = runCatching { fmt.parse(dataFim.trim())?.time }.getOrNull() ?: hojeMs
-            val limiteMs = minOf(hojeMs, fimMs)
-            val diasDecorridos = (((limiteMs - inicioMs) / (24L * 60L * 60L * 1000L)).toInt() + 1).coerceAtLeast(1)
-            val semanas = (diasDecorridos / 7.0).coerceAtLeast(1.0)
-            val metaSemanal = diasDisponiveisAnamnese.coerceIn(1, 7)
-            val treinosEsperados = kotlin.math.ceil(semanas * metaSemanal.toDouble()).toInt().coerceAtLeast(metaSemanal)
-            val treinosRealizados = eventoStorage.listarPorAluno(alunoId).count { ev ->
-                val d = runCatching { fmt.parse(ev.data)?.time }.getOrNull() ?: 0L
-                ev.tipo.equals("Treino", ignoreCase = true) && d in inicioMs..(limiteMs + 86_400_000L)
+            if (inicioMs == null || metaSemanal == null || inicioMs > hojeMs) {
+                null
+            } else {
+                val fimMs = runCatching { fmt.parse(dataFim.trim())?.time }.getOrNull() ?: hojeMs
+                val limiteMs = minOf(hojeMs, fimMs)
+                val diasDecorridos =
+                    (((limiteMs - inicioMs) / (24L * 60L * 60L * 1000L)).toInt() + 1).coerceAtLeast(
+                        1
+                    )
+                // Meta proporcional ao período já decorrido (não exige a semana inteira no 1º dia)
+                val treinosEsperados = Math.round(diasDecorridos * metaSemanal / 7.0).toInt()
+                if (treinosEsperados < 1) {
+                    null
+                } else {
+                    // Conta dias distintos com treino CONCLUÍDO pelo aluno. O evento "Treino: ..."
+                    // criado quando o professor prescreve a ficha não é treino realizado.
+                    val diasTreinados = eventoStorage.listarPorAluno(alunoId)
+                        .filter { ev ->
+                            ev.tipo.equals("Treino", ignoreCase = true) &&
+                                    ev.titulo.startsWith("Treino concluído", ignoreCase = true)
+                        }
+                        .filter { ev ->
+                            val d = runCatching { fmt.parse(ev.data)?.time }.getOrNull()
+                                ?: return@filter false
+                            d in inicioMs..limiteMs
+                        }
+                        .map { it.data.trim() }
+                        .distinct()
+                        .size
+                    val percentual =
+                        ((diasTreinados * 100.0) / treinosEsperados).toInt().coerceIn(0, 100)
+                    Triple(percentual, diasTreinados, treinosEsperados)
+                }
             }
-            val percentual = ((treinosRealizados * 100.0) / treinosEsperados).toInt().coerceIn(0, 100)
-            Triple(percentual, treinosRealizados, treinosEsperados)
-        } else null
-    }
+        }
 
     val seletorVideo = androidx.activity.compose.rememberLauncherForActivityResult(
         contract = androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
@@ -8670,7 +8835,7 @@ fun TelaFormularioTreino(
                 fontSize = 14.sp,
                 color = TextoSecundario
             )
-            if (recomendacaoFrequencia != null && recomendacaoFrequencia.first < 80) {
+            if (recomendacaoFrequencia != null && recomendacaoFrequencia.first < LIMITE_ADESAO_TREINO_PERCENTUAL) {
                 val (pct, realizados, esperados) = recomendacaoFrequencia
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -8686,7 +8851,7 @@ fun TelaFormularioTreino(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "O aluno realizou $realizados de $esperados treinos esperados no ciclo (mínimo recomendado conforme anamnese: ${diasDisponiveisAnamnese}x/semana e 80% de adesão). Recomenda-se manter a ficha base antes de alterar o treino completo, mas você pode prosseguir se necessário.",
+                            text = "O aluno realizou $realizados de $esperados treinos esperados no ciclo (mínimo recomendado conforme anamnese: ${diasDisponiveisAnamnese}x/semana e ${LIMITE_ADESAO_TREINO_PERCENTUAL}% de adesão). Recomenda-se manter a ficha base antes de alterar o treino completo, mas você pode prosseguir se necessário.",
                             fontSize = 12.sp,
                             color = Color(0xFF5D4037)
                         )
@@ -9270,7 +9435,8 @@ fun TelaFormularioTreino(
                                     )
                                 )
                             }
-                            val hojeCargaStr = SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).format(Date())
+                            val hojeCargaStr =
+                                SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).format(Date())
                             val alunoFbIdCarga = withContext(Dispatchers.IO) {
                                 runCatching {
                                     FitCareDatabase.getDatabase(contextoEventos)
@@ -9735,6 +9901,7 @@ fun TelaDetalhesTreino(
                         DialogoPlayerVideoExercicio(
                             tituloExercicio = titulo,
                             videoUrl = url,
+                            videoTipo = if (url.startsWith("/")) "LOCAL" else "LINK",
                             onFechar = { videoEmReproducao = null }
                         )
                     }

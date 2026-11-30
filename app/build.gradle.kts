@@ -1,3 +1,12 @@
+import java.util.Properties
+
+val localProperties = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
+    }
+}
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -12,6 +21,11 @@ android {
         version = release(37)
     }
 
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
     defaultConfig {
         applicationId = "br.com.icaros.fitcare"
         minSdk = 24
@@ -21,6 +35,14 @@ android {
 
         testInstrumentationRunner =
             "androidx.test.runner.AndroidJUnitRunner"
+
+        val adminUid = localProperties.getProperty("FITCARE_ADMIN_UID").orEmpty()
+        val adminEmail = localProperties.getProperty("FITCARE_ADMIN_EMAIL").orEmpty()
+        val professorEmail = localProperties.getProperty("FITCARE_PROFESSOR_EMAIL").orEmpty()
+
+        buildConfigField("String", "ADMIN_UID", "\"$adminUid\"")
+        buildConfigField("String", "ADMIN_EMAIL", "\"$adminEmail\"")
+        buildConfigField("String", "PROFESSOR_EMAIL", "\"$professorEmail\"")
     }
 
     buildTypes {

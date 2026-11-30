@@ -425,12 +425,8 @@ fun TelaCriarAnamnese(
                                     Locale.getDefault()
                                 ).format(Date())
                             )
-
                             anamneseRepository.importarDocumento(documento)
-
                             onSalvo()
-                            onSalvo()
-
                         } catch (e: Exception) {
                             mensagemErro = e.message
                                 ?: "Não foi possível salvar a anamnese."
