@@ -1,5 +1,6 @@
 package br.com.icaros.fitcare
 
+import androidx.compose.ui.zIndex
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -268,7 +269,11 @@ fun TelaPeriodizacaoAluno(
                 .statusBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 10.dp)
         ) {
-            Box(modifier = Modifier.align(Alignment.CenterStart)) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .zIndex(2f)
+            ) {
                 BotaoVoltarPadrao(
                     onVoltar = { voltarNivelAnterior() }
                 )
@@ -438,7 +443,18 @@ fun TelaPeriodizacaoAluno(
                     CalendarioMacrocicloConsolidado(
                         macrociclo = macro,
                         mesociclos = mesociclos,
-                        microciclos = todosMicrociclosDoMacro
+                        microciclos = todosMicrociclosDoMacro,
+                        periodizacaoRepository = periodizacaoRepository,
+                        treinosAluno = treinosAluno,
+                        modoSomenteLeitura = false,
+                        onAbrirMicrocicloParaEdicao = { microClicado ->
+                            val mesoPai = mesociclos.firstOrNull { it.id == microClicado.mesocicloId }
+                            if (mesoPai != null) {
+                                mesoSelecionado = mesoPai
+                                microSelecionado = microClicado
+                            }
+                        },
+                        onVisualizarTreino = onVisualizarTreino
                     )
                     VisaoCompletaMacrociclo(
                         macrociclo = macro,
@@ -818,6 +834,9 @@ fun TelaPeriodizacaoAluno(
             subtituloInicial = editarMeso?.foco ?: "",
             inicioInicial = editarMeso?.dataInicio ?: "",
             fimInicial = editarMeso?.dataFim ?: "",
+            limiteInicioPai = macroSelecionado!!.dataInicio,
+            limiteFimPai = macroSelecionado!!.dataFim,
+            nomeCicloPai = "Macrociclo",
             onDismiss = { mostrarDialogoMeso = false },
             onSalvar = { nome, foco, inicio, fim ->
                 scope.launch {
@@ -851,6 +870,9 @@ fun TelaPeriodizacaoAluno(
             subtituloInicial = editarMicro?.objetivoSemanal ?: "",
             inicioInicial = editarMicro?.dataInicio ?: "",
             fimInicial = editarMicro?.dataFim ?: "",
+            limiteInicioPai = mesoSelecionado!!.dataInicio,
+            limiteFimPai = mesoSelecionado!!.dataFim,
+            nomeCicloPai = "Mesociclo",
             onDismiss = { mostrarDialogoMicro = false },
             onSalvar = { nome, meta, inicio, fim ->
                 scope.launch {
@@ -876,6 +898,7 @@ fun TelaPeriodizacaoAluno(
             }
         )
     }
+
     if (mostrarDialogoSessao && microSelecionado != null) {
         var diaSelecionado by remember { mutableStateOf(editarSessao?.diaSemana ?: "SEGUNDA") }
         var tituloSessao by remember { mutableStateOf(editarSessao?.titulo ?: "") }
@@ -991,7 +1014,13 @@ fun TelaPeriodizacaoAluno(
 fun CalendarioMacrocicloConsolidado(
     macrociclo: MacrocicloEntity,
     mesociclos: List<MesocicloEntity>,
-    microciclos: List<MicrocicloEntity> = emptyList()
+    microciclos: List<MicrocicloEntity> = emptyList(),
+    periodizacaoRepository: PeriodizacaoRepository? = null,
+    treinosAluno: List<TreinoEntity> = emptyList(),
+    modoSomenteLeitura: Boolean = false,
+    sessoesExternas: Map<Long, List<SessaoPeriodizacaoEntity>> = emptyMap(),
+    onAbrirMicrocicloParaEdicao: ((MicrocicloEntity) -> Unit)? = null,
+    onVisualizarTreino: ((Long) -> Unit)? = null
 ) {
     val escuro = temaEscuroAtivoState
     val corCartao = if (escuro) Color(0xFF172331) else Color.White
@@ -1035,6 +1064,11 @@ fun CalendarioMacrocicloConsolidado(
                 set(Calendar.MILLISECOND, 0)
             }
         )
+    }
+
+    // Estado para abrir preview ao clicar em uma data do calendário
+    var diaSelecionadoPreview by remember {
+        mutableStateOf<Triple<String, String, MicrocicloEntity>?>(null)
     }
 
     Card(
@@ -1122,9 +1156,10 @@ fun CalendarioMacrocicloConsolidado(
                         if (dia == null) {
                             Box(modifier = Modifier.weight(1f).height(34.dp))
                         } else {
-                            val dataDia = (mesAtualCal.clone() as Calendar).apply {
+                            val calDia = (mesAtualCal.clone() as Calendar).apply {
                                 set(Calendar.DAY_OF_MONTH, dia)
-                            }.time
+                            }
+                            val dataDia = calDia.time
 
                             val dentroMacro = dataInicioMacro != null && dataFimMacro != null &&
                                     !dataDia.before(dataInicioMacro) && !dataDia.after(dataFimMacro)
@@ -1153,12 +1188,33 @@ fun CalendarioMacrocicloConsolidado(
                                 else -> corTextoPrincipal
                             }
 
+                            val microAlvo = if (indiceMicroAtivo >= 0) microciclos[indiceMicroAtivo] else null
+
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(34.dp)
                                     .padding(horizontal = 2.dp)
-                                    .background(corFundoDia, RoundedCornerShape(8.dp)),
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(corFundoDia)
+                                    .clickable(enabled = microAlvo != null) {
+                                        if (microAlvo != null) {
+                                            val codDia = when (calDia.get(Calendar.DAY_OF_WEEK)) {
+                                                Calendar.MONDAY -> "SEGUNDA"
+                                                Calendar.TUESDAY -> "TERCA"
+                                                Calendar.WEDNESDAY -> "QUARTA"
+                                                Calendar.THURSDAY -> "QUINTA"
+                                                Calendar.FRIDAY -> "SEXTA"
+                                                Calendar.SATURDAY -> "SABADO"
+                                                else -> "DOMINGO"
+                                            }
+                                            diaSelecionadoPreview = Triple(
+                                                fmt.format(dataDia),
+                                                codDia,
+                                                microAlvo
+                                            )
+                                        }
+                                    },
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
@@ -1177,7 +1233,7 @@ fun CalendarioMacrocicloConsolidado(
 
             if (microciclos.isNotEmpty()) {
                 Text(
-                    text = "Microciclos (Semanas) no período:",
+                    text = "Microciclos (Semanas) no período (toque em uma data para ver a sessão):",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     color = corTextoPrincipal
@@ -1217,33 +1273,120 @@ fun CalendarioMacrocicloConsolidado(
                         }
                     }
                 }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(10.dp)
-                                .background(corDestaque.copy(alpha = 0.25f), RoundedCornerShape(3.dp))
+            }
+        }
+    }
+    diaSelecionadoPreview?.let { (dataBr, codDia, microAlvo) ->
+        val sessoesBanco by (periodizacaoRepository?.listarSessoes(microAlvo.id)
+            ?: kotlinx.coroutines.flow.flowOf(emptyList())).collectAsState(initial = emptyList())
+        val sessoesMicro = if (sessoesExternas.containsKey(microAlvo.id)) {
+            sessoesExternas[microAlvo.id].orEmpty()
+        } else {
+            sessoesBanco
+        }
+        val sessoesDoDia = sessoesMicro.filter { it.diaSemana.equals(codDia, ignoreCase = true) }
+
+        val nomeDiaLegivel = DIAS_SEMANA_PERIODIZACAO.firstOrNull { it.first == codDia }?.second ?: codDia
+        AlertDialog(
+            onDismissRequest = { diaSelecionadoPreview = null },
+            title = {
+                Text(
+                    text = "$nomeDiaLegivel • $dataBr",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Microciclo: ${microAlvo.nome}",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = corDestaque
+                    )
+                    if (microAlvo.objetivoSemanal.isNotBlank()) {
+                        Text(
+                            text = "Meta: ${microAlvo.objetivoSemanal}",
+                            fontSize = 12.sp,
+                            color = corTextoSecundario
                         )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text("Macrociclo", fontSize = 11.sp, color = corTextoSecundario)
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(10.dp)
-                                .background(corDestaque, RoundedCornerShape(3.dp))
+                    HorizontalDivider()
+                    if (sessoesDoDia.isEmpty()) {
+                        Text(
+                            text = "Descanso / nenhuma sessão programada para este dia.",
+                            fontSize = 13.sp,
+                            color = corTextoSecundario
                         )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text("Mesociclo ativo", fontSize = 11.sp, color = corTextoSecundario)
+                    } else {
+                        sessoesDoDia.forEach { sessao ->
+                            val trVinc = treinosAluno.firstOrNull { it.id == sessao.treinoId }
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = corDestaque.copy(alpha = 0.12f)
+                                )
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Text(
+                                        text = "Sessão: ${sessao.titulo}",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp
+                                    )
+                                    if (trVinc != null) {
+                                        Text(
+                                            text = "Treino vinculado: ${trVinc.nome}",
+                                            fontSize = 12.sp,
+                                            color = corDestaque,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                    if (sessao.observacoes.isNotBlank()) {
+                                        Text(
+                                            text = "Observações: ${sessao.observacoes}",
+                                            fontSize = 11.sp,
+                                            color = corTextoSecundario
+                                        )
+                                    }
+                                    if (trVinc != null && onVisualizarTreino != null) {
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        OutlinedButton(
+                                            onClick = {
+                                                diaSelecionadoPreview = null
+                                                onVisualizarTreino(trVinc.id)
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text("Abrir ficha de treino")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (!modoSomenteLeitura && onAbrirMicrocicloParaEdicao != null) {
+                    TextButton(onClick = {
+                        diaSelecionadoPreview = null
+                        onAbrirMicrocicloParaEdicao(microAlvo)
+                    }) {
+                        Text("Editar sessões da semana", fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    TextButton(onClick = { diaSelecionadoPreview = null }) {
+                        Text("Fechar")
+                    }
+                }
+            },
+            dismissButton = {
+                if (!modoSomenteLeitura && onAbrirMicrocicloParaEdicao != null) {
+                    TextButton(onClick = { diaSelecionadoPreview = null }) {
+                        Text("Fechar")
                     }
                 }
             }
-        }
+        )
     }
 }
 
@@ -1256,6 +1399,9 @@ private fun DialogoFormCiclo(
     subtituloInicial: String,
     inicioInicial: String,
     fimInicial: String,
+    limiteInicioPai: String? = null,
+    limiteFimPai: String? = null,
+    nomeCicloPai: String = "",
     onDismiss: () -> Unit,
     onSalvar: (String, String, String, String) -> Unit
 ) {
@@ -1377,6 +1523,19 @@ private fun DialogoFormCiclo(
                         return@TextButton
                     }
                 }
+                val calPaiInicio = limiteInicioPai?.let { parseDataBrParaCalendar(it) }
+                val calPaiFim = limiteFimPai?.let { parseDataBrParaCalendar(it) }
+                if (calPaiInicio != null && calInicio.before(calPaiInicio)) {
+                    erroData = "A data de início deve estar dentro do $nomeCicloPai ($limiteInicioPai a $limiteFimPai)."
+                    return@TextButton
+                }
+                if (calPaiFim != null) {
+                    val calFimCheck = if (dataFim.isNotBlank()) parseDataBrParaCalendar(dataFim) else calInicio
+                    if (calFimCheck == null || calFimCheck.after(calPaiFim)) {
+                        erroData = "A data de término ultrapassa o período do $nomeCicloPai ($limiteInicioPai a $limiteFimPai)."
+                        return@TextButton
+                    }
+                }
                 onSalvar(nome, subtitulo, dataInicio, dataFim)
             }) {
                 Text("Salvar")
@@ -1461,7 +1620,16 @@ fun VisaoCompletaMacrociclo(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     } else {
+                        val coresSemanas = listOf(
+                            Color(0xFF2E7D32), // Verde
+                            Color(0xFF1565C0), // Azul
+                            Color(0xFFEF6C00), // Laranja
+                            Color(0xFF6A1B9A), // Roxo
+                            Color(0xFF00838F), // Ciano
+                            Color(0xFFC62828)  // Vermelho
+                        )
                         microciclos.forEachIndexed { idxMicro, micro ->
+                            val corSemanaBadge = coresSemanas[idxMicro % coresSemanas.size]
                             val sessoes by periodizacaoRepository
                                 .listarSessoes(micro.id)
                                 .collectAsState(initial = emptyList())
@@ -1474,7 +1642,6 @@ fun VisaoCompletaMacrociclo(
                                     modifier = Modifier.padding(10.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-// Cabeçalho Semana + Nome do Microciclo + Frequência
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -1483,7 +1650,7 @@ fun VisaoCompletaMacrociclo(
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Box(
                                                 modifier = Modifier
-                                                    .background(Color(0xFF2E7D32), RoundedCornerShape(6.dp))
+                                                    .background(corSemanaBadge, RoundedCornerShape(6.dp))
                                                     .padding(horizontal = 8.dp, vertical = 3.dp)
                                             ) {
                                                 Text(
@@ -1508,7 +1675,7 @@ fun VisaoCompletaMacrociclo(
                                             color = MaterialTheme.colorScheme.primary
                                         )
                                     }
-// Chips visuais de Dias + Treino (substituindo as células amarelas da planilha)
+                                    // Chips visuais de Dias + Treino (substituindo as células amarelas da planilha)
                                     if (sessoes.isEmpty()) {
                                         Text(
                                             text = "Sem dias de treino definidos nesta semana.",
