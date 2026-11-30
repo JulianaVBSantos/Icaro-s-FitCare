@@ -111,7 +111,7 @@ fun TelaCadastroAdminInicial(
         )
 
         OutlinedTextField(
-            value = "julianavieirabsantos@gmail.com",
+            value = "BuildConfig.ADMIN_EMAIL",
             onValueChange = {},
             readOnly = true,
             label = {
@@ -261,7 +261,7 @@ fun TelaCadastroAdminInicial(
 
                         usuarioRepository.criarAdminInicial(
                             nome = nome.trim(),
-                            email = "julianavieirabsantos@gmail.com",
+                            email = BuildConfig.ADMIN_EMAIL,
                             senha = senha,
                             emailProfessorInicial = emailProfessor.trim(),
                             senhaProfessorInicial = senhaProfessor

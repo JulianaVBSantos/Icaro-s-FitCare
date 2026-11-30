@@ -2,6 +2,7 @@ package br.com.icaros.fitcare
 
 import android.content.Context
 import android.graphics.Paint
+import android.util.Log
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,7 +25,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import br.com.icaros.fitcare.data.AlunoRepository
 import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -42,8 +42,93 @@ data class RegistroCargaExercicio(
 
 object HistoricoCargasAlunoStorage {
 
+    private const val TAG = "HistoricoCargas"
+    private const val COLECAO_HISTORICO = "historico_cargas"
+
     private fun normalizarNome(nome: String): String =
         nome.trim().lowercase(Locale.ROOT)
+
+    // Id estável do registro na nuvem: o mesmo registro nunca é gravado duas vezes.
+    private fun idRegistroRemoto(nomeExercicio: String, timestamp: Long): String =
+        "${timestamp}_${Integer.toHexString(normalizarNome(nomeExercicio).hashCode())}"
+
+    private fun prefsDoAluno(context: Context, alunoId: Long) =
+        context.getSharedPreferences("fitcare_hist_cargas_permanente_$alunoId", Context.MODE_PRIVATE)
+
+    private fun lerMapa(context: Context, alunoId: Long): JSONObject =
+        runCatching {
+            JSONObject(prefsDoAluno(context, alunoId).getString("mapa_exercicios", "{}") ?: "{}")
+        }.getOrDefault(JSONObject())
+
+    private fun salvarMapa(context: Context, alunoId: Long, mapa: JSONObject) {
+        prefsDoAluno(context, alunoId).edit().putString("mapa_exercicios", mapa.toString()).apply()
+    }
+
+    private fun ordenarPorTimestamp(arr: JSONArray): JSONArray {
+        val itens = (0 until arr.length())
+            .mapNotNull { arr.optJSONObject(it) }
+            .sortedBy { it.optLong("timestamp") }
+        return JSONArray().also { novo -> itens.forEach { novo.put(it) } }
+    }
+
+    // Insere o registro no mapa local se ele ainda não existir (mesmo timestamp e carga).
+    // Devolve true quando inseriu.
+    private fun inserirSeAusente(
+        mapa: JSONObject,
+        nomeExercicio: String,
+        carga: String,
+        data: String,
+        timestamp: Long
+    ): Boolean {
+        val chave = normalizarNome(nomeExercicio)
+        val objEx = mapa.optJSONObject(chave) ?: JSONObject().apply {
+            put("nomeExibicao", nomeExercicio.trim())
+            put("registros", JSONArray())
+        }
+        val arr = objEx.optJSONArray("registros") ?: JSONArray()
+        for (i in 0 until arr.length()) {
+            val r = arr.optJSONObject(i) ?: continue
+            if (r.optLong("timestamp") == timestamp && r.optString("carga") == carga) return false
+        }
+        arr.put(
+            JSONObject().apply {
+                put("data", data)
+                put("carga", carga)
+                put("timestamp", timestamp)
+            }
+        )
+        objEx.put("registros", ordenarPorTimestamp(arr))
+        mapa.put(chave, objEx)
+        return true
+    }
+
+    // Um documento por registro em alunos/{id}/historico_cargas (somente inclusão).
+    // Antes o histórico ia num campo único do documento do aluno, e as regras do
+    // Firestore negavam essa gravação para o aluno: o professor nunca recebia nada.
+    private fun enviarRegistroRemoto(
+        alunoFirebaseId: String,
+        nomeExercicio: String,
+        carga: String,
+        data: String,
+        timestamp: Long
+    ) {
+        FirebaseFirestore.getInstance()
+            .collection("alunos")
+            .document(alunoFirebaseId)
+            .collection(COLECAO_HISTORICO)
+            .document(idRegistroRemoto(nomeExercicio, timestamp))
+            .set(
+                mapOf(
+                    "nomeExercicio" to nomeExercicio,
+                    "carga" to carga,
+                    "data" to data,
+                    "timestamp" to timestamp
+                )
+            )
+            .addOnFailureListener { e ->
+                Log.e(TAG, "Falha ao enviar registro de carga; será reenviado na próxima sincronização.", e)
+            }
+    }
 
     fun registrarCarga(
         context: Context,
@@ -57,40 +142,25 @@ object HistoricoCargasAlunoStorage {
         val cargaLimpa = carga.trim()
         if (nomeLimpo.isBlank() || cargaLimpa.isBlank()) return
 
-        val prefs = context.getSharedPreferences("fitcare_hist_cargas_permanente_$alunoId", Context.MODE_PRIVATE)
-        val raiz = runCatching { JSONObject(prefs.getString("mapa_exercicios", "{}") ?: "{}") }
-            .getOrDefault(JSONObject())
-
+        val raiz = lerMapa(context, alunoId)
         val chave = normalizarNome(nomeLimpo)
-        val objEx = raiz.optJSONObject(chave) ?: JSONObject().apply {
-            put("nomeExibicao", nomeLimpo)
-            put("registros", JSONArray())
-        }
-        objEx.put("nomeExibicao", nomeLimpo)
-        val arr = objEx.optJSONArray("registros") ?: JSONArray()
+        val registrosAtuais = raiz.optJSONObject(chave)?.optJSONArray("registros")
+        val ultimo = if (registrosAtuais != null && registrosAtuais.length() > 0) {
+            registrosAtuais.optJSONObject(registrosAtuais.length() - 1)
+        } else null
 
         // Evita duplicata idêntica consecutiva na mesma data
-        val ultimo = if (arr.length() > 0) arr.optJSONObject(arr.length() - 1) else null
-        if (ultimo == null || ultimo.optString("carga") != cargaLimpa || ultimo.optString("data") != data) {
-            arr.put(
-                JSONObject().apply {
-                    put("data", data)
-                    put("carga", cargaLimpa)
-                    put("timestamp", System.currentTimeMillis())
-                }
-            )
+        if (ultimo != null && ultimo.optString("carga") == cargaLimpa && ultimo.optString("data") == data) {
+            return
         }
-        objEx.put("registros", arr)
-        raiz.put(chave, objEx)
 
-        val jsonFinal = raiz.toString()
-        prefs.edit().putString("mapa_exercicios", jsonFinal).apply()
+        val timestamp = System.currentTimeMillis()
+        inserirSeAusente(raiz, nomeLimpo, cargaLimpa, data, timestamp)
+        raiz.optJSONObject(chave)?.put("nomeExibicao", nomeLimpo)
+        salvarMapa(context, alunoId, raiz)
 
         if (!alunoFirebaseId.isNullOrBlank()) {
-            FirebaseFirestore.getInstance()
-                .collection("alunos")
-                .document(alunoFirebaseId)
-                .set(mapOf("historicoCargasJson" to jsonFinal), SetOptions.merge())
+            enviarRegistroRemoto(alunoFirebaseId, nomeLimpo, cargaLimpa, data, timestamp)
         }
     }
 
@@ -104,34 +174,85 @@ object HistoricoCargasAlunoStorage {
         return arr.optJSONObject(arr.length() - 1)?.optString("carga")?.takeIf { it.isNotBlank() }
     }
 
-    suspend fun sincronizarDoFirestore(context: Context, alunoId: Long, alunoFirebaseId: String?) {
-        if (alunoFirebaseId.isNullOrBlank()) return
-        withContext(Dispatchers.IO) {
+    // Sincroniza nos dois sentidos: traz da nuvem o que falta neste aparelho e envia o que
+    // só existe aqui (inclusive histórico antigo que nunca chegou ao servidor).
+    // Devolve false quando não foi possível falar com o Firestore.
+    suspend fun sincronizarDoFirestore(context: Context, alunoId: Long, alunoFirebaseId: String?): Boolean {
+        if (alunoFirebaseId.isNullOrBlank()) return false
+        return withContext(Dispatchers.IO) {
             try {
-                val doc = FirebaseFirestore.getInstance()
+                val docAluno = FirebaseFirestore.getInstance()
                     .collection("alunos")
                     .document(alunoFirebaseId)
-                    .get()
-                    .await()
-                val remotoStr = doc.getString("historicoCargasJson").orEmpty()
-                if (remotoStr.isNotBlank()) {
-                    val prefs = context.getSharedPreferences("fitcare_hist_cargas_permanente_$alunoId", Context.MODE_PRIVATE)
-                    val localObj = runCatching { JSONObject(prefs.getString("mapa_exercicios", "{}") ?: "{}") }.getOrDefault(JSONObject())
-                    val remotoObj = runCatching { JSONObject(remotoStr) }.getOrDefault(JSONObject())
-                    val keys = remotoObj.keys()
+                val remotos = docAluno.collection(COLECAO_HISTORICO).get().await().documents
+                val idsRemotos = remotos.map { it.id }.toSet()
+                val mapa = lerMapa(context, alunoId)
+
+                // 1) nuvem -> aparelho
+                for (doc in remotos) {
+                    val nome = doc.getString("nomeExercicio").orEmpty()
+                    val carga = doc.getString("carga").orEmpty()
+                    val data = doc.getString("data").orEmpty()
+                    val ts = doc.getLong("timestamp") ?: 0L
+                    if (nome.isBlank() || carga.isBlank() || data.isBlank()) continue
+                    inserirSeAusente(mapa, nome, carga, data, ts)
+                }
+
+                // 2) formato antigo (campo único no cadastro do aluno): só leitura
+                val legado = runCatching { docAluno.get().await().getString("historicoCargasJson") }
+                    .getOrNull().orEmpty()
+                val legadoObj = if (legado.isNotBlank()) runCatching { JSONObject(legado) }.getOrNull() else null
+                if (legadoObj != null) {
+                    val keys = legadoObj.keys()
                     while (keys.hasNext()) {
                         val k = keys.next()
-                        val exRem = remotoObj.optJSONObject(k) ?: continue
-                        val exLoc = localObj.optJSONObject(k)
-                        val lenRem = exRem.optJSONArray("registros")?.length() ?: 0
-                        val lenLoc = exLoc?.optJSONArray("registros")?.length() ?: 0
-                        if (lenRem >= lenLoc) {
-                            localObj.put(k, exRem)
+                        val ex = legadoObj.optJSONObject(k) ?: continue
+                        val nome = ex.optString("nomeExibicao").ifBlank { k }
+                        val regs = ex.optJSONArray("registros") ?: continue
+                        for (i in 0 until regs.length()) {
+                            val r = regs.optJSONObject(i) ?: continue
+                            val c = r.optString("carga")
+                            val d = r.optString("data")
+                            if (c.isBlank() || d.isBlank()) continue
+                            inserirSeAusente(mapa, nome, c, d, r.optLong("timestamp"))
                         }
                     }
-                    prefs.edit().putString("mapa_exercicios", localObj.toString()).apply()
                 }
-            } catch (_: Exception) {
+                salvarMapa(context, alunoId, mapa)
+
+                // 3) aparelho -> nuvem (só o que ainda não está lá)
+                val chaves = mapa.keys()
+                while (chaves.hasNext()) {
+                    val k = chaves.next()
+                    val ex = mapa.optJSONObject(k) ?: continue
+                    val nome = ex.optString("nomeExibicao").ifBlank { k }
+                    val regs = ex.optJSONArray("registros") ?: continue
+                    for (i in 0 until regs.length()) {
+                        val r = regs.optJSONObject(i) ?: continue
+                        val ts = r.optLong("timestamp")
+                        if (ts <= 0L) continue
+                        val id = idRegistroRemoto(nome, ts)
+                        if (id in idsRemotos) continue
+                        try {
+                            docAluno.collection(COLECAO_HISTORICO).document(id).set(
+                                mapOf(
+                                    "nomeExercicio" to nome,
+                                    "carga" to r.optString("carga"),
+                                    "data" to r.optString("data"),
+                                    "timestamp" to ts
+                                )
+                            ).await()
+                        } catch (e: Exception) {
+                            if (e is kotlinx.coroutines.CancellationException) throw e
+                            Log.e(TAG, "Não foi possível enviar um registro antigo de carga.", e)
+                        }
+                    }
+                }
+                true
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                Log.e(TAG, "Erro ao sincronizar o histórico de cargas.", e)
+                false
             }
         }
     }
@@ -140,9 +261,7 @@ object HistoricoCargasAlunoStorage {
         context: Context,
         alunoId: Long
     ): List<Pair<String, List<RegistroCargaExercicio>>> {
-        val prefs = context.getSharedPreferences("fitcare_hist_cargas_permanente_$alunoId", Context.MODE_PRIVATE)
-        val raiz = runCatching { JSONObject(prefs.getString("mapa_exercicios", "{}") ?: "{}") }
-            .getOrDefault(JSONObject())
+        val raiz = lerMapa(context, alunoId)
         val resultado = mutableListOf<Pair<String, List<RegistroCargaExercicio>>>()
         val keys = raiz.keys()
         while (keys.hasNext()) {
@@ -159,7 +278,7 @@ object HistoricoCargasAlunoStorage {
                         add(RegistroCargaExercicio(d, c, item.optLong("timestamp")))
                     }
                 }
-            }
+            }.sortedBy { it.timestamp }
             if (regs.isNotEmpty()) {
                 resultado.add(nomeExib to regs)
             }
@@ -177,16 +296,25 @@ fun TelaProgressaoCargaAluno(
     val context = LocalContext.current
     val aluno by repository.buscarPorId(alunoId).collectAsState(initial = null)
     var busca by remember { mutableStateOf("") }
+    var carregandoNuvem by remember(alunoId) { mutableStateOf(true) }
     var listaHistorico by remember(alunoId) {
         mutableStateOf(HistoricoCargasAlunoStorage.listarTodosExerciciosComHistorico(context, alunoId))
     }
     var exercicioSelecionado by remember { mutableStateOf<String?>(null) }
+    var falhaSincronizacao by remember(alunoId) { mutableStateOf(false) }
 
     LaunchedEffect(alunoId, aluno?.firebaseId) {
-        HistoricoCargasAlunoStorage.sincronizarDoFirestore(context, alunoId, aluno?.firebaseId)
-        listaHistorico = HistoricoCargasAlunoStorage.listarTodosExerciciosComHistorico(context, alunoId)
-        if (exercicioSelecionado == null && listaHistorico.isNotEmpty()) {
-            exercicioSelecionado = listaHistorico.first().first
+        val fbId = aluno?.firebaseId
+        if (!fbId.isNullOrBlank()) {
+            carregandoNuvem = true
+            falhaSincronizacao = !HistoricoCargasAlunoStorage.sincronizarDoFirestore(context, alunoId, fbId)
+            listaHistorico = HistoricoCargasAlunoStorage.listarTodosExerciciosComHistorico(context, alunoId)
+            if (exercicioSelecionado == null && listaHistorico.isNotEmpty()) {
+                exercicioSelecionado = listaHistorico.first().first
+            }
+            carregandoNuvem = false
+        } else if (aluno != null) {
+            carregandoNuvem = false
         }
     }
 
@@ -229,6 +357,13 @@ fun TelaProgressaoCargaAluno(
                 fontSize = 12.sp,
                 color = if (temaEscuroAtivoState) Color(0xFFA2B5C8) else Color(0xFF526579)
             )
+            if (falhaSincronizacao) {
+                Text(
+                    text = "Não foi possível atualizar com a nuvem agora. Mostrando o que está salvo neste aparelho.",
+                    fontSize = 12.sp,
+                    color = Color(0xFFC62828)
+                )
+            }
 
             OutlinedTextField(
                 value = busca,
@@ -237,6 +372,7 @@ fun TelaProgressaoCargaAluno(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
+            if (carregandoNuvem) { CircularProgressIndicator() }
             if (filtrados.isEmpty()) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),

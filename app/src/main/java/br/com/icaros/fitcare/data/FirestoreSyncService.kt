@@ -14,8 +14,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
+
+// Impede duas sincronizações do aluno ao mesmo tempo (listener em tempo real, worker e tela).
+private val mutexSincronizacaoAluno = Mutex()
 
 class FirestoreSyncService(
     private val usuarioDao: UsuarioDao,
@@ -308,7 +313,9 @@ class FirestoreSyncService(
             ) {
                 return false
             }
-            sincronizarAlunos()
+            if (database.syncOperationDao().listarPendentes().isNotEmpty()) {
+                sincronizarAlunos()
+            }
             sincronizarLeituraAlunos()
             val anamneseDao = database.anamneseAtribuidaDao()
             val perguntaDao = database.perguntaAnamneseAtribuidaDao()
@@ -523,29 +530,63 @@ class FirestoreSyncService(
                         batch.set(documentoAnamnese, dados, SetOptions.merge())
 
                         val perguntas = perguntaDao.listarParaSincronizacao(anamnese.id)
-                        for (pergunta in perguntas) {
-                            val perguntaFirestoreId =
-                                pergunta.firestoreId?.takeIf { it.isNotBlank() }
-                                    ?: UUID.randomUUID().toString().also {
-                                        perguntaDao.atribuirFirestoreId(pergunta.id, it)
-                                    }
-                            val dadosPergunta = hashMapOf(
-                                "firestoreId" to perguntaFirestoreId,
-                                "texto" to pergunta.texto,
-                                "tipoResposta" to pergunta.tipoResposta,
-                                "opcoes" to pergunta.opcoes,
-                                "obrigatoria" to pergunta.obrigatoria,
-                                "ordem" to pergunta.ordem
-                            )
-                            val refPergunta = documentoAnamnese
-                                .collection("perguntas")
-                                .document(perguntaFirestoreId)
-                            batch.set(refPergunta, dadosPergunta, SetOptions.merge())
+                        val perguntasRemotasSnap =
+                            documentoAnamnese.collection("perguntas").get().await()
+                        if (perguntasRemotasSnap.isEmpty && perguntas.isNotEmpty()) {
+                            for (pergunta in perguntas) {
+                                val perguntaFirestoreId =
+                                    pergunta.firestoreId?.takeIf { it.isNotBlank() }
+                                        ?: UUID.randomUUID().toString().also {
+                                            perguntaDao.atribuirFirestoreId(pergunta.id, it)
+                                        }
+                                val dadosPergunta = hashMapOf(
+                                    "firestoreId" to perguntaFirestoreId,
+                                    "texto" to pergunta.texto,
+                                    "tipoResposta" to pergunta.tipoResposta,
+                                    "opcoes" to pergunta.opcoes,
+                                    "obrigatoria" to pergunta.obrigatoria,
+                                    "ordem" to pergunta.ordem
+                                )
+                                batch.set(
+                                    documentoAnamnese.collection("perguntas")
+                                        .document(perguntaFirestoreId),
+                                    dadosPergunta,
+                                    SetOptions.merge()
+                                )
+                            }
                         }
                         batch.commit().await()
-
                     } else {
-                        val statusRemoto = remotoExistente.getString("status") ?: anamnese.status
+                        val perguntas = perguntaDao.listarParaSincronizacao(anamnese.id)
+                        val perguntasRemotasSnap =
+                            documentoAnamnese.collection("perguntas").get().await()
+                        if (perguntasRemotasSnap.isEmpty && perguntas.isNotEmpty()) {
+                            val batchPergs = firestore.batch()
+                            for (pergunta in perguntas) {
+                                val perguntaFirestoreId =
+                                    pergunta.firestoreId?.takeIf { it.isNotBlank() }
+                                        ?: UUID.randomUUID().toString().also {
+                                            perguntaDao.atribuirFirestoreId(pergunta.id, it)
+                                        }
+                                val dadosPergunta = hashMapOf(
+                                    "firestoreId" to perguntaFirestoreId,
+                                    "texto" to pergunta.texto,
+                                    "tipoResposta" to pergunta.tipoResposta,
+                                    "opcoes" to pergunta.opcoes,
+                                    "obrigatoria" to pergunta.obrigatoria,
+                                    "ordem" to pergunta.ordem
+                                )
+                                batchPergs.set(
+                                    documentoAnamnese.collection("perguntas")
+                                        .document(perguntaFirestoreId),
+                                    dadosPergunta,
+                                    SetOptions.merge()
+                                )
+                            }
+                            batchPergs.commit().await()
+                        }
+                        val statusRemoto =
+                            remotoExistente.getString("status") ?: anamnese.status
                         val statusCombinado = combinarStatus(anamnese.status, statusRemoto)
                         val remotoMillis = remotoExistente.getLong("updatedAtMillis") ?: 0L
                         if (anamnese.updatedAtMillis <= remotoMillis && statusCombinado == statusRemoto) {
@@ -588,6 +629,9 @@ class FirestoreSyncService(
             false
         }
     }
+
+
+
 
     suspend fun sincronizarModelosAnamnese(): Boolean {
         val firebaseUser = firebaseAuth.currentUser ?: return false
@@ -688,7 +732,10 @@ class FirestoreSyncService(
         }
     }
 
-    suspend fun sincronizarAnamnesesAtribuidasDoAluno(): Boolean {
+    suspend fun sincronizarAnamnesesAtribuidasDoAluno(): Boolean =
+        mutexSincronizacaoAluno.withLock { sincronizarAnamnesesAtribuidasDoAlunoInterno() }
+
+    private suspend fun sincronizarAnamnesesAtribuidasDoAlunoInterno(): Boolean {
         val firebaseUser = firebaseAuth.currentUser ?: return false
         val uid = firebaseUser.uid
         return try {
@@ -810,8 +857,6 @@ class FirestoreSyncService(
                     )
                 }
             }
-
-            sincronizarTreinosDoAluno()
             sucesso
         } catch (e: CancellationException) {
             throw e
@@ -1177,6 +1222,10 @@ class FirestoreSyncService(
         }
     }
 
+    // Garante que a anamnese padrão do primeiro acesso exista e esteja COMPLETA.
+    // É idempotente: nunca regrava documentos que já existem (as regras não deixam o
+    // aluno alterar perguntas nem campos de controle da anamnese) e cria só o que falta,
+    // tudo em um único lote, para nunca ficar pela metade.
     private suspend fun garantirAnamnesePadraoPrimeiroAcesso(
         alunoFirebaseId: String,
         professorUid: String,
@@ -1189,11 +1238,15 @@ class FirestoreSyncService(
         val anamneseFbId = "padrao_inicial_$alunoFirebaseId"
         val docAnamnese = colecaoAnamneses.document(anamneseFbId)
         val snapPadrao = docAnamnese.get().await()
-        val existentes = colecaoAnamneses.get().await()
+        val padraoJaExiste = snapPadrao.exists()
 
-        // Se já existe outra anamnese ou a padrão já foi respondida, não sobrescreve
-        if (!existentes.isEmpty && (!snapPadrao.exists() || snapPadrao.getString("status") == "RESPONDIDA")) {
-            return
+        if (padraoJaExiste) {
+            // Já respondida: não mexe mais (o professor pode reenviar pelo app)
+            if (snapPadrao.getString("status") == "RESPONDIDA") return
+        } else {
+            // O professor já atribuiu outra anamnese antes do primeiro acesso: não força a padrão
+            val existentes = colecaoAnamneses.get().await()
+            if (!existentes.isEmpty) return
         }
 
         val hojeStr = java.text.SimpleDateFormat("dd/MM/yyyy", java.util.Locale("pt", "BR"))
@@ -1221,23 +1274,6 @@ class FirestoreSyncService(
                 "Outro"
             ).forEach { put(it) }
         }.toString()
-        val dadosAnamnese = hashMapOf<String, Any>(
-            "firestoreId" to anamneseFbId,
-            "professorUid" to professorUid,
-            "alunoFirebaseId" to alunoFirebaseId,
-            "alunoAuthUid" to alunoUid,
-            "nomeModelo" to "Anamnese Padrão Inicial",
-            "profissionalResponsavel" to "",
-            "identificadorExterno" to "PADRAO_OBRIGATORIA",
-            "excluida" to false,
-            "status" to "PENDENTE",
-            "dataCriacao" to hojeStr,
-            "dataEnvio" to hojeStr,
-            "dataInicioResposta" to "",
-            "dataResposta" to "",
-            "updatedAtMillis" to agoraMs
-        )
-        docAnamnese.set(dadosAnamnese, SetOptions.merge()).await()
         val opcoesFrequenciaJson = org.json.JSONArray().apply {
             listOf(
                 "Não pratico atualmente",
@@ -1246,7 +1282,6 @@ class FirestoreSyncService(
                 "5 ou mais vezes por semana"
             ).forEach { put(it) }
         }.toString()
-
         val opcoesDiasSemanaJson = org.json.JSONArray().apply {
             listOf(
                 "Segunda-feira",
@@ -1261,45 +1296,66 @@ class FirestoreSyncService(
 
         val perguntasPadrao = listOf(
             Triple("Qual é o seu principal objetivo com o treinamento?", "TEXTO", ""),
-            Triple(
-                "Condições de saúde ou dores articulares",
-                "SIM_NAO_CHECKBOX",
-                opcoesCondicoesJson
-            ),
-            Triple(
-                "Restrições físicas ou limitações de exercício",
-                "SIM_NAO_CHECKBOX",
-                opcoesRestricoesJson
-            ),
+            Triple("Condições de saúde ou dores articulares", "SIM_NAO_CHECKBOX", opcoesCondicoesJson),
+            Triple("Restrições físicas ou limitações de exercício", "SIM_NAO_CHECKBOX", opcoesRestricoesJson),
             Triple("Você pratica atividade física atualmente?", "SIM_NAO", ""),
-            Triple(
-                "Com que frequência pratica atividade física?",
-                "MULTIPLA_ESCOLHA",
-                opcoesFrequenciaJson
-            ),
+            Triple("Com que frequência pratica atividade física?", "MULTIPLA_ESCOLHA", opcoesFrequenciaJson),
             Triple("Possui alguma lesão ou limitação física?", "SIM_NAO_TEXTO", ""),
             Triple("Utiliza algum medicamento?", "SIM_NAO_TEXTO", ""),
-            Triple(
-                "Qual é a sua disponibilidade semanal para treinar?",
-                "CHECKBOX",
-                opcoesDiasSemanaJson
-            ),
+            Triple("Qual é a sua disponibilidade semanal para treinar?", "CHECKBOX", opcoesDiasSemanaJson),
             Triple("Existe alguma informação adicional que gostaria de compartilhar?", "TEXTO", "")
         )
         val obrigatoriasIdx = setOf(0, 1, 2, 3, 4, 5, 7)
+
+        val colecaoPerguntas = docAnamnese.collection("perguntas")
+        val idsPerguntasExistentes = if (padraoJaExiste) {
+            colecaoPerguntas.get().await().documents.map { it.id }.toSet()
+        } else {
+            emptySet()
+        }
+
+        val lote = firestore.batch()
+        var gravacoes = 0
+        if (!padraoJaExiste) {
+            lote.set(
+                docAnamnese,
+                hashMapOf<String, Any>(
+                    "firestoreId" to anamneseFbId,
+                    "professorUid" to professorUid,
+                    "alunoFirebaseId" to alunoFirebaseId,
+                    "alunoAuthUid" to alunoUid,
+                    "nomeModelo" to "Anamnese Padrão Inicial",
+                    "profissionalResponsavel" to "",
+                    "identificadorExterno" to "PADRAO_OBRIGATORIA",
+                    "excluida" to false,
+                    "status" to "PENDENTE",
+                    "dataCriacao" to hojeStr,
+                    "dataEnvio" to hojeStr,
+                    "dataInicioResposta" to "",
+                    "dataResposta" to "",
+                    "updatedAtMillis" to agoraMs
+                )
+            )
+            gravacoes++
+        }
         perguntasPadrao.forEachIndexed { idx, (texto, tipo, opcoes) ->
             val pergId = "perg_padrao_${alunoFirebaseId}_$idx"
-            docAnamnese.collection("perguntas").document(pergId).set(
-                hashMapOf(
+            if (pergId in idsPerguntasExistentes) return@forEachIndexed
+            lote.set(
+                colecaoPerguntas.document(pergId),
+                hashMapOf<String, Any>(
                     "firestoreId" to pergId,
                     "texto" to texto,
                     "tipoResposta" to tipo,
                     "opcoes" to opcoes,
                     "obrigatoria" to (idx in obrigatoriasIdx),
                     "ordem" to idx
-                ),
-                SetOptions.merge()
-            ).await()
+                )
+            )
+            gravacoes++
+        }
+        if (gravacoes > 0) {
+            lote.commit().await()
         }
     }
 
@@ -1735,24 +1791,31 @@ class FirestoreSyncService(
         alunoFirebaseId: String
     ): ListenerRegistration? {
         if (alunoFirebaseId.isBlank()) return null
+        var ultimoSyncAnamMs = 0L
+        var ultimoSyncTreinoMs = 0L
+
         val regAnamneses = firestore.collection(COLECAO_ALUNOS)
             .document(alunoFirebaseId)
             .collection("anamneses_atribuidas")
-            .addSnapshotListener { snapshots, _ ->
-                if (snapshots != null) {
-                    scope.launch(Dispatchers.IO) {
-                        sincronizarAnamnesesAtribuidasDoAluno()
-                    }
+            .addSnapshotListener { snapshots, err ->
+                if (err != null || snapshots == null || snapshots.metadata.hasPendingWrites()) return@addSnapshotListener
+                val agora = System.currentTimeMillis()
+                if (agora - ultimoSyncAnamMs < 15_000L) return@addSnapshotListener
+                ultimoSyncAnamMs = agora
+                scope.launch(Dispatchers.IO) {
+                    sincronizarAnamnesesAtribuidasDoAluno()
                 }
             }
         val regTreinos = firestore.collection(COLECAO_ALUNOS)
             .document(alunoFirebaseId)
             .collection("treinos")
-            .addSnapshotListener { snapshots, _ ->
-                if (snapshots != null) {
-                    scope.launch(Dispatchers.IO) {
-                        sincronizarTreinosDoAluno()
-                    }
+            .addSnapshotListener { snapshots, err ->
+                if (err != null || snapshots == null || snapshots.metadata.hasPendingWrites()) return@addSnapshotListener
+                val agora = System.currentTimeMillis()
+                if (agora - ultimoSyncTreinoMs < 15_000L) return@addSnapshotListener
+                ultimoSyncTreinoMs = agora
+                scope.launch(Dispatchers.IO) {
+                    sincronizarTreinosDoAluno()
                 }
             }
         return ListenerRegistration {

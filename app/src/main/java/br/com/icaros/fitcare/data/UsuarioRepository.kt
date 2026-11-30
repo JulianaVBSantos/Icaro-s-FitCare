@@ -13,6 +13,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
+import br.com.icaros.fitcare.BuildConfig
 
 class UsuarioRepository(
     private val usuarioDao: UsuarioDao,
@@ -24,11 +25,10 @@ class UsuarioRepository(
         private const val PERFIL_ALUNO = "ALUNO"
         private const val PERFIL_ADMIN = "ADMIN"
 
-        private const val UID_ADMIN_AUTORIZADO = "Bcqsue17eVVdJ4Ajc9EhoTQfJ8b2"
+        private const val UID_ADMIN_AUTORIZADO = BuildConfig.ADMIN_UID
         private const val NOME_FIREBASE_APP_SECUNDARIO = "FitCareTeacherProvisioning"
-
-        private const val EMAIL_PROFESSOR_INICIAL = "REMOVED_EMAIL"
-        private const val EMAIL_ADMIN_INICIAL = "julianavieirabsantos@gmail.com"
+        private const val EMAIL_PROFESSOR_INICIAL = BuildConfig.PROFESSOR_EMAIL
+        private const val EMAIL_ADMIN_INICIAL = BuildConfig.ADMIN_EMAIL
     }
 
     // FIREBASE AUTHENTICATION
