@@ -3,6 +3,12 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+   // Permite que qualquer usuário (ou apenas logados) leia a versão do app, mas proíbe alterações
+    match /configuracao/app {
+      allow read: if request.auth != null; // Troque para "if true;" se quiser checar antes do login
+      allow write: if false;
+    }
+
     // FUNÇÕES DE AUTENTICAÇÃO E VÍNCULO
 
     function autenticado() {
@@ -319,6 +325,13 @@ service cloud.firestore {
       match /periodizacao/{docId} {
         allow read: if professorOuAlunoVinculado(alunoId);
         allow create, update, delete: if professorDonoDoAluno(alunoId);
+      }
+
+      // HISTÓRICO DE CARGAS POR EXERCÍCIO (Progressão permanente)
+      match /historico_cargas/{registroId} {
+        allow read: if professorOuAlunoVinculado(alunoId);
+        allow create, update: if professorOuAlunoVinculado(alunoId);
+        allow delete: if professorDonoDoAluno(alunoId);
       }
 
       // TREINOS E EXERCÍCIOS DO ALUNO

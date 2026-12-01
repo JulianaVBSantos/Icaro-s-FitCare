@@ -341,6 +341,102 @@ enum class AppScreen {
     ProgressaoCarga
 }
 
+@Composable
+fun VerificarAtualizacaoApk() {
+    val context = LocalContext.current
+    val prefsUpdate = remember {
+        context.getSharedPreferences("fitcare_app_update", android.content.Context.MODE_PRIVATE)
+    }
+    var dadosUpdateObrigatorio by remember {
+        val versaoSalva = prefsUpdate.getInt("versao_remota_pendente", 0)
+        val nomeSalvo = prefsUpdate.getString("versao_nome_pendente", "").orEmpty()
+        val urlSalva = prefsUpdate.getString("url_download_pendente", "").orEmpty()
+        mutableStateOf(
+            if (versaoSalva > BuildConfig.VERSION_CODE && urlSalva.isNotBlank()) {
+                nomeSalvo to urlSalva
+            } else {
+                null
+            }
+        )
+    }
+
+    LaunchedEffect(Unit) {
+        try {
+            // Limpa pendência antiga caso o usuário já tenha instalado a nova versão
+            val versaoPendente = prefsUpdate.getInt("versao_remota_pendente", 0)
+            if (versaoPendente in 1..BuildConfig.VERSION_CODE) {
+                prefsUpdate.edit()
+                    .remove("versao_remota_pendente")
+                    .remove("versao_nome_pendente")
+                    .remove("url_download_pendente")
+                    .apply()
+                dadosUpdateObrigatorio = null
+            }
+
+            FirebaseAuth.getInstance().currentUser?.uid ?: return@LaunchedEffect
+
+            val hojeStr = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT)
+                .format(java.util.Date())
+            val ultimaDataVerificada = prefsUpdate.getString("ultima_data_verificacao", "")
+
+            // Consulta o Firestore apenas 1 vez por dia (após a meia-noite)
+            if (ultimaDataVerificada == hojeStr) return@LaunchedEffect
+
+            val doc = FirebaseFirestore.getInstance()
+                .collection("configuracao")
+                .document("app")
+                .get()
+                .await()
+
+            prefsUpdate.edit().putString("ultima_data_verificacao", hojeStr).apply()
+
+            if (doc.exists()) {
+                val versaoRemota = (doc.getLong("versaoCodigo") ?: 0L).toInt()
+                val versaoNome = doc.getString("versaoNome").orEmpty()
+                val urlDownload = doc.getString("urlDownload").orEmpty()
+
+                if (versaoRemota > BuildConfig.VERSION_CODE && urlDownload.isNotBlank()) {
+                    prefsUpdate.edit()
+                        .putInt("versao_remota_pendente", versaoRemota)
+                        .putString("versao_nome_pendente", versaoNome)
+                        .putString("url_download_pendente", urlDownload)
+                        .apply()
+                    dadosUpdateObrigatorio = versaoNome to urlDownload
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    dadosUpdateObrigatorio?.let { (versaoNome, urlDownload) ->
+        AlertDialog(
+            onDismissRequest = { /* Bloqueado: atualização obrigatória */ },
+            title = {
+                Text(
+                    text = "Atualização obrigatória" + if (versaoNome.isNotBlank()) " (v$versaoNome)" else "",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text("Uma nova versão do Ícaro's FitCare está disponível. Para continuar utilizando o aplicativo, baixe e instale a atualização.")
+            },
+            confirmButton = {
+                Button(onClick = {
+                    runCatching {
+                        val intent = android.content.Intent(
+                            android.content.Intent.ACTION_VIEW,
+                            android.net.Uri.parse(urlDownload)
+                        )
+                        context.startActivity(intent)
+                    }
+                }) {
+                    Text("Baixar atualização", fontWeight = FontWeight.Bold)
+                }
+            }
+        )
+    }
+}
+
 // Fluxo do aplicativo
 @Composable
 fun FitCareApp(
@@ -579,6 +675,7 @@ fun FitCareApp(
                     .fillMaxSize()
                     .background(FundoApp)
             ) {
+                VerificarAtualizacaoApk()
                 when (tela) {
                     AppScreen.ProgressaoCarga -> {
                         alunoSelecionadoId?.let { id ->
