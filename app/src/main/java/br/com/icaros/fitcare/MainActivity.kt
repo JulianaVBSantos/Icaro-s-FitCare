@@ -342,11 +342,12 @@ enum class AppScreen {
 }
 
 @Composable
-fun VerificarAtualizacaoApk() {
+fun VerificarAtualizacaoApk(sessaoVersao: Int) {
     val context = LocalContext.current
     val prefsUpdate = remember {
         context.getSharedPreferences("fitcare_app_update", android.content.Context.MODE_PRIVATE)
     }
+
     var dadosUpdateObrigatorio by remember {
         val versaoSalva = prefsUpdate.getInt("versao_remota_pendente", 0)
         val nomeSalvo = prefsUpdate.getString("versao_nome_pendente", "").orEmpty()
@@ -358,9 +359,10 @@ fun VerificarAtualizacaoApk() {
                 null
             }
         )
+
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(sessaoVersao) {
         try {
             // Limpa pendência antiga caso o usuário já tenha instalado a nova versão
             val versaoPendente = prefsUpdate.getInt("versao_remota_pendente", 0)
@@ -675,7 +677,11 @@ fun FitCareApp(
                     .fillMaxSize()
                     .background(FundoApp)
             ) {
-                VerificarAtualizacaoApk()
+                VerificarAtualizacaoApk(sessaoVersao = sessaoVersao)
+
+
+
+
                 when (tela) {
                     AppScreen.ProgressaoCarga -> {
                         alunoSelecionadoId?.let { id ->
