@@ -26,3 +26,7 @@ keystore.properties
 app/google-services.json
 *service-account*.json
 *firebase-adminsdk*.json
+
+# Firebase
+app/google-services.json
+app/google-services-*.json
