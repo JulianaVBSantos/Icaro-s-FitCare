@@ -1,5 +1,8 @@
 package br.com.icaros.fitcare
 
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -113,6 +116,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.res.painterResource
 import br.com.icaros.fitcare.data.AlunoSyncWorker
+import androidx.activity.compose.BackHandler
 
 // Paleta de Cores Dinâmica (Tema White e Tema Dark)
 internal var temaEscuroAtivoState by mutableStateOf(false)
@@ -666,6 +670,85 @@ fun FitCareApp(
             )
         }
     ) {
+        var ultimoToqueVoltarMs by remember { mutableLongStateOf(0L) }
+        val activityAtual = context as? android.app.Activity
+
+        BackHandler(
+            enabled = !alunoAutenticado &&
+                    (tela == AppScreen.Dashboard ||
+                            tela == AppScreen.AdminDashboard ||
+                            (tela == AppScreen.Login && perfilSelecionado == null))
+        ) {
+            val agora = System.currentTimeMillis()
+            if (agora - ultimoToqueVoltarMs < 2000L) {
+                activityAtual?.finish()
+            } else {
+                ultimoToqueVoltarMs = agora
+                Toast.makeText(
+                    context,
+                    "Clique em voltar novamente para fechar o aplicativo",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        BackHandler(
+            enabled = !alunoAutenticado &&
+                    !(tela == AppScreen.Login && perfilSelecionado == null) &&
+                    tela != AppScreen.Dashboard &&
+                    tela != AppScreen.AdminDashboard
+        ) {
+        if (tela == AppScreen.Login && perfilSelecionado != null && !alunoAutenticado) {
+                perfilSelecionado = null
+            } else {
+                tela = when (tela) {
+                    AppScreen.CadastroAdminInicial, AppScreen.CadastroProfessor -> {
+                        perfilSelecionado = null
+                        AppScreen.Login
+                    }
+
+                    AppScreen.PerfilAluno -> AppScreen.Alunos
+                    AppScreen.EditarAluno, AppScreen.LinhaDoTempoAluno, AppScreen.ProgressaoCarga, AppScreen.Periodizacao -> AppScreen.PerfilAluno
+                    AppScreen.RegistroEventoAluno -> {
+                        eventoEmEdicao = null
+                        AppScreen.LinhaDoTempoAluno
+                    }
+
+                    AppScreen.DetalhesTreino -> if (voltarDetalhesTreinoParaPeriodizacao) {
+                        voltarDetalhesTreinoParaPeriodizacao = false
+                        AppScreen.Periodizacao
+                    } else {
+                        AppScreen.PerfilAluno
+                    }
+
+                    AppScreen.FormularioTreino -> if (treinoSelecionadoId != null) AppScreen.Treinos else AppScreen.SelecionarAlunoTreino
+
+                    AppScreen.SelecionarAlunoTreino -> {
+                        registrarNovoTreino = false
+                        AppScreen.Treinos
+                    }
+
+                    AppScreen.ModelosAnamnese -> if (voltarModelosParaPerfil) {
+                        voltarModelosParaPerfil = false
+                        AppScreen.PerfilAluno
+                    } else {
+                        AppScreen.Dashboard
+                    }
+
+                    AppScreen.VisualizarAnamnese -> if (voltarVisualizacaoParaPerfil) {
+                        voltarVisualizacaoParaPerfil = false
+                        AppScreen.PerfilAluno
+                    } else {
+                        AppScreen.ModelosAnamnese
+                    }
+
+                    AppScreen.CriarModeloAnamnese, AppScreen.FormularioAnamnese -> AppScreen.ModelosAnamnese
+                    AppScreen.CadastroAluno -> AppScreen.Alunos
+                    AppScreen.Alunos, AppScreen.Treinos, AppScreen.GerenciarExercicios, AppScreen.CentralAtencao -> AppScreen.Dashboard
+                    else -> AppScreen.Dashboard
+                }
+            }
+        }
         Surface(
             modifier = Modifier
                 .fillMaxSize()
@@ -678,9 +761,6 @@ fun FitCareApp(
                     .background(FundoApp)
             ) {
                 VerificarAtualizacaoApk(sessaoVersao = sessaoVersao)
-
-
-
 
                 when (tela) {
                     AppScreen.ProgressaoCarga -> {
@@ -872,7 +952,8 @@ fun FitCareApp(
                                         FirebaseAuth.getInstance().signOut()
                                         sessaoVersao++
                                         alunoAutenticado = false
-                                        perfilSelecionado = "ALUNO" // Use "PROFESSOR" no onSair do TelaDashboard
+                                        perfilSelecionado =
+                                            "ALUNO" // Use "PROFESSOR" no onSair do TelaDashboard
                                         tela = AppScreen.Login
                                     }
                                 }
@@ -907,7 +988,9 @@ fun FitCareApp(
                                     if (usuario.perfil == "PROFESSOR") {
                                         val uid = FirebaseAuth.getInstance().currentUser?.uid
                                         if (!uid.isNullOrBlank()) {
-                                            DispositivoRepository(context).registrarAtividade(uid)
+                                            DispositivoRepository(context).registrarAtividade(
+                                                uid
+                                            )
                                         }
                                     }
                                     if (
@@ -1213,7 +1296,7 @@ fun FitCareApp(
                             modoSelecaoTreino = true,
                             onVoltar = {
                                 registrarNovoTreino = false
-                                tela = AppScreen.Dashboard
+                                tela = AppScreen.Treinos
                             },
                             onSelecionarAluno = { aluno ->
                                 alunoSelecionadoId = aluno.id
@@ -2029,7 +2112,10 @@ fun TelaCadastroAluno(
                             kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
                                 try {
                                     val db = FitCareDatabase.getDatabase(context)
-                                    FirestoreSyncService(db.usuarioDao(), db).sincronizarAlunos()
+                                    FirestoreSyncService(
+                                        db.usuarioDao(),
+                                        db
+                                    ).sincronizarAlunos()
                                 } catch (_: Exception) {
                                 }
                             }
@@ -2366,6 +2452,18 @@ fun TelaLogin(
     }
 }
 
+fun rotuloStatusClinico(status: String): String {
+    return if (status.equals("Normal", ignoreCase = true) || status.equals(
+            "Em dia",
+            ignoreCase = true
+        )
+    ) {
+        "S/ observação"
+    } else {
+        status
+    }
+}
+
 // Tela de Dashboard principal do professor (com sino zerando notificações lidas, Central de Atenção e cabeçalho limpo)
 @Composable
 fun TelaDashboard(
@@ -2428,7 +2526,9 @@ fun TelaDashboard(
         withContext(Dispatchers.IO) {
             try {
                 val db = FitCareDatabase.getDatabase(context)
-                FirestoreSyncService(db.usuarioDao(), db).sincronizarEventosAlunosProfessor(context)
+                FirestoreSyncService(db.usuarioDao(), db).sincronizarEventosAlunosProfessor(
+                    context
+                )
                 withContext(Dispatchers.Main) {
                     eventosSyncVersao++
                 }
@@ -2465,7 +2565,8 @@ fun TelaDashboard(
             val dataFimStr = treino.dataFim.trim()
             if (dataFimStr.isBlank()) return@mapNotNull null
             val dataFim =
-                runCatching { formatoData.parse(dataFimStr) }.getOrNull() ?: return@mapNotNull null
+                runCatching { formatoData.parse(dataFimStr) }.getOrNull()
+                    ?: return@mapNotNull null
             val aluno = alunos.firstOrNull { it.id == treino.alunoId } ?: return@mapNotNull null
 
             when {
@@ -2505,7 +2606,8 @@ fun TelaDashboard(
         "treino_${tipo}_${treino.id}_${treino.dataFim}" !in idsNotificacoesLidas
     }
 
-    val totalNotificacoesNaoLidas = notificacoesAnamneseNaoLidas.size + alertasTreinosNaoLidos.size
+    val totalNotificacoesNaoLidas =
+        notificacoesAnamneseNaoLidas.size + alertasTreinosNaoLidos.size
 
     // Notificações na barra de status para anamneses concluídas
     LaunchedEffect(notificacoesAnamneseNaoLidas) {
@@ -2660,7 +2762,10 @@ fun TelaDashboard(
                         onClick = {
                             val novoTema = !temaEscuroAtivoState
                             temaEscuroAtivoState = novoTema
-                            context.getSharedPreferences(PREFERENCIAS_SESSAO, Context.MODE_PRIVATE)
+                            context.getSharedPreferences(
+                                PREFERENCIAS_SESSAO,
+                                Context.MODE_PRIVATE
+                            )
                                 .edit()
                                 .putBoolean("tema_escuro_ativo", novoTema)
                                 .apply()
@@ -2684,7 +2789,7 @@ fun TelaDashboard(
                     BotaoSairPadrao(onSair = onSair)
                 }
             }
-// 2. IDENTIFICAÇÃO SUTIL DO PERFIL + SAUDAÇÃO
+            // 2. IDENTIFICAÇÃO SUTIL DO PERFIL + SAUDAÇÃO
             var nomeRealProfessor by remember {
                 mutableStateOf(
                     SessaoUsuario.usuarioAtual?.nome
@@ -2693,9 +2798,25 @@ fun TelaDashboard(
                         .orEmpty()
                 )
             }
+            val prefsProf = remember {
+                context.getSharedPreferences(PREFERENCIAS_SESSAO, Context.MODE_PRIVATE)
+            }
+            val uidProfAtual = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+            var fotoProfBase64 by remember(uidProfAtual) {
+                mutableStateOf(prefsProf.getString("foto_prof_b64_$uidProfAtual", null))
+            }
+            val scopeDash = rememberCoroutineScope()
+            var uriFotoParaAjustar by remember { mutableStateOf<android.net.Uri?>(null) }
+            val seletorFotoProf = androidx.activity.compose.rememberLauncherForActivityResult(
+                contract = androidx.activity.result.contract.ActivityResultContracts.GetContent()
+            ) { uri ->
+                if (uri != null) {
+                    uriFotoParaAjustar = uri
+                }
+            }
             LaunchedEffect(Unit) {
                 val uid = FirebaseAuth.getInstance().currentUser?.uid
-                if (!uid.isNullOrBlank() && nomeRealProfessor.isBlank()) {
+                if (!uid.isNullOrBlank()) {
                     try {
                         val doc = FirebaseFirestore.getInstance()
                             .collection("usuarios")
@@ -2703,10 +2824,15 @@ fun TelaDashboard(
                             .get()
                             .await()
                         val nomeFirestore = doc.getString("nome")?.trim().orEmpty()
-                        if (nomeFirestore.isNotBlank()) {
+                        if (nomeFirestore.isNotBlank() && nomeRealProfessor.isBlank()) {
                             nomeRealProfessor = nomeFirestore
                         }
-                    } catch (e: Exception) {
+                        val fotoRemota = doc.getString("fotoPerfilBase64")
+                        if (!fotoRemota.isNullOrBlank()) {
+                            fotoProfBase64 = fotoRemota
+                            prefsProf.edit().putString("foto_prof_b64_$uid", fotoRemota).apply()
+                        }
+                    } catch (_: Exception) {
                     }
                 }
             }
@@ -2723,53 +2849,125 @@ fun TelaDashboard(
 
                 else -> nomeRealProfessor.substringBefore(" ").trim()
             }
-            Column(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 6.dp)
+                    .padding(horizontal = 20.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text(
-                    text = if (primeiroNomeProfessor.isNotBlank()) {
-                        "PROFESSOR • ${primeiroNomeProfessor.uppercase()}"
-                    } else {
-                        "PROFESSOR"
-                    },
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 1.sp,
-                    color = TextoSecundario
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = if (primeiroNomeProfessor.isNotBlank()) {
-                        "Bem-vindo de volta, $primeiroNomeProfessor!"
-                    } else {
-                        "Bem-vindo de volta!"
-                    },
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = TextoPrincipal
-                )
-                if (!nuvemSincronizada && statusSincronizacao.contains(
-                        "Offline",
-                        ignoreCase = true
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (primeiroNomeProfessor.isNotBlank()) {
+                            "PROFESSOR • ${primeiroNomeProfessor.uppercase()}"
+                        } else {
+                            "PROFESSOR"
+                        },
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 1.sp,
+                        color = TextoSecundario
                     )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = if (primeiroNomeProfessor.isNotBlank()) {
+                            "Bem-vindo de volta, $primeiroNomeProfessor!"
+                        } else {
+                            "Bem-vindo de volta!"
+                        },
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = TextoPrincipal
+                    )
+                }
+                uriFotoParaAjustar?.let { uriSelecionada ->
+                    DialogoRecorteCircularFoto(
+                        uri = uriSelecionada,
+                        onCancelar = { uriFotoParaAjustar = null },
+                        onConfirmar = { bitmapRecortado ->
+                            uriFotoParaAjustar = null
+                            scopeDash.launch(Dispatchers.IO) {
+                                try {
+                                    val out = java.io.ByteArrayOutputStream()
+                                    bitmapRecortado.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, out)
+                                    val b64 = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
+
+                                    withContext(Dispatchers.Main) {
+                                        fotoProfBase64 = b64
+                                        if (uidProfAtual.isNotBlank()) {
+                                            prefsProf.edit().putString("foto_prof_b64_$uidProfAtual", b64).apply()
+                                        }
+                                        Toast.makeText(context, "Foto de perfil atualizada!", Toast.LENGTH_SHORT).show()
+                                    }
+
+                                    val uid = FirebaseAuth.getInstance().currentUser?.uid
+                                    if (!uid.isNullOrBlank()) {
+                                        val dbFs = FirebaseFirestore.getInstance()
+                                        runCatching {
+                                            dbFs.collection("usuarios").document(uid)
+                                                .set(
+                                                    mapOf("fotoPerfilBase64" to b64),
+                                                    com.google.firebase.firestore.SetOptions.merge()
+                                                )
+                                                .await()
+                                        }
+                                        val alunosSnap = runCatching {
+                                            dbFs.collection("alunos").whereEqualTo("professorUid", uid).get().await()
+                                        }.getOrNull()
+                                        if (alunosSnap != null) {
+                                            for (docAl in alunosSnap.documents) {
+                                                runCatching {
+                                                    docAl.reference.set(
+                                                        mapOf(
+                                                            "fotoProfessorBase64" to b64,
+                                                            "nomeProfessor" to nomeRealProfessor
+                                                        ),
+                                                        com.google.firebase.firestore.SetOptions.merge()
+                                                    ).await()
+                                                }
+                                            }
+                                        }
+                                    }
+                                } catch (e: Exception) {
+                                    withContext(Dispatchers.Main) {
+                                        Toast.makeText(context, "Erro ao processar foto: ${e.message}", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        }
+                    )
+                }
+
+                val bitmapProf = remember(fotoProfBase64) {
+                    fotoProfBase64?.takeIf { it.isNotBlank() }?.let { b64 ->
+                        runCatching {
+                            val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                ?.asImageBitmap()
+                        }.getOrNull()
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(AzulMuitoClaro)
+                        .clickable { seletorFotoProf.launch("image/*") },
+                    contentAlignment = Alignment.Center
                 ) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.CloudOff,
-                            contentDescription = null,
-                            tint = TextoSecundario,
-                            modifier = Modifier.size(13.dp)
+                    if (bitmapProf != null) {
+                        Image(
+                            bitmap = bitmapProf,
+                            contentDescription = "Alterar foto do professor",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
                         )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text(
-                            text = "Sem conexão • alterações serão enviadas automaticamente",
-                            fontSize = 11.sp,
-                            color = TextoSecundario
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Person,
+                            contentDescription = "Definir foto de perfil",
+                            tint = AzulPrincipal,
+                            modifier = Modifier.size(24.dp)
                         )
                     }
                 }
@@ -2807,13 +3005,7 @@ fun TelaDashboard(
                             fontSize = 25.sp
                         )
                     },
-                    trailingIcon = {
-                        Text(
-                            text = "☷",
-                            color = TextoSecundario,
-                            fontSize = 20.sp
-                        )
-                    },
+
                     shape = RoundedCornerShape(13.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedContainerColor = Branco,
@@ -3268,7 +3460,7 @@ private fun DashboardAluno(
                     .padding(horizontal = 9.dp, vertical = 5.dp)
             ) {
                 Text(
-                    text = status,
+                    text = rotuloStatusClinico(status),
                     color = statusTextoCor,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Medium
@@ -3448,43 +3640,30 @@ fun TelaAlunos(
                 Spacer(modifier = Modifier.height(14.dp))
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    listOf(
-                        "Todos",
-                        "Normal",
-                        "Atenção",
-                        "Prioridade"
-                    ).forEach { tag ->
+                    listOf("Todos", "Normal", "Atenção", "Prioridade").forEach { tag ->
                         val selecionado = filtroSelecionado == tag
                         Box(
                             modifier = Modifier
                                 .background(
-                                    color = if (selecionado) {
-                                        AzulPrincipal
-                                    } else {
-                                        Branco
-                                    },
+                                    color = if (selecionado) AzulPrincipal else Branco,
                                     shape = RoundedCornerShape(20.dp)
                                 )
-                                .clickable {
-                                    filtroSelecionado = tag
-                                }
-                                .padding(
-                                    horizontal = 18.dp,
-                                    vertical = 8.dp
-                                )
+                                .clickable { filtroSelecionado = tag }
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
                         ) {
                             Text(
-                                text = tag,
-                                color = if (selecionado) {
-                                    Color.White
-                                } else {
-                                    TextoPrincipal
-                                },
+                                text = if (tag == "Normal") "S/ observação" else tag,
+                                color = if (selecionado) Color.White else TextoPrincipal,
                                 fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -3681,7 +3860,7 @@ fun TelaAlunos(
                                             )
                                     ) {
                                         Text(
-                                            text = status,
+                                            text = rotuloStatusClinico(status),
                                             color = corTextoStatus,
                                             fontSize = 11.sp
                                         )
@@ -4173,7 +4352,7 @@ fun TelaPerfilAluno(
                             .padding(horizontal = 10.dp, vertical = 3.dp)
                     ) {
                         Text(
-                            text = statusAluno,
+                            text = rotuloStatusClinico(statusAluno),
                             color = corTextoStatus,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
@@ -4323,7 +4502,7 @@ fun TelaPerfilAluno(
                             .padding(horizontal = 12.dp, vertical = 5.dp)
                     ) {
                         Text(
-                            text = statusAluno.uppercase(),
+                            text = rotuloStatusClinico(statusAluno).uppercase(),
                             color = corTextoStatus,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold
@@ -4658,7 +4837,8 @@ fun TelaPerfilAluno(
                                                                     docAnamRef.collection("respostas")
                                                                         .get().await()
                                                                 for (rDoc in respsSnap.documents) {
-                                                                    rDoc.reference.delete().await()
+                                                                    rDoc.reference.delete()
+                                                                        .await()
                                                                 }
                                                                 val opcoesCond = JSONArray(
                                                                     listOf(
@@ -5193,7 +5373,9 @@ fun TelaPerfilAluno(
                                     kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
                                         try {
                                             val db =
-                                                FitCareDatabase.getDatabase(contextoEventosPerfil)
+                                                FitCareDatabase.getDatabase(
+                                                    contextoEventosPerfil
+                                                )
                                             FirestoreSyncService(
                                                 db.usuarioDao(),
                                                 db
@@ -5883,9 +6065,10 @@ fun GraficoCarteiraAlunos(
             ) {
                 LegendaIndicador(
                     cor = Color(0xFF36844A),
-                    rotulo = "Em dia",
+                    rotulo = "S/ observação",
                     detalhe = "$emDia ($pctEmDia%)"
                 )
+
                 LegendaIndicador(
                     cor = Color(0xFFE5A50A),
                     rotulo = "Atenção",
@@ -5946,7 +6129,11 @@ fun GraficoCarteiraAlunos(
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = String.format(Locale("pt", "BR"), "%.1f", mediaFrequenciaSemanal),
+                        text = String.format(
+                            Locale("pt", "BR"),
+                            "%.1f",
+                            mediaFrequenciaSemanal
+                        ),
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color(0xFF36844A)
@@ -6022,7 +6209,11 @@ fun GraficoRegistrosAluno(eventos: List<EventoAluno>) {
 
     val categorias = listOf(
         Triple("Treinos", eventos.count { it.tipo == "Treino" }, AzulPrincipal),
-        Triple("Avaliações", eventos.count { it.tipo == "Avaliação física" }, Color(0xFF36844A)),
+        Triple(
+            "Avaliações",
+            eventos.count { it.tipo == "Avaliação física" },
+            Color(0xFF36844A)
+        ),
         Triple("Dor", eventos.count { it.tipo == "Dor / desconforto" }, Vermelho),
         Triple(
             "Outros",
@@ -6172,7 +6363,8 @@ object CentralAtencaoAnalyzer {
 
             // 2. Regra de Dor Recorrente: 2 treinos consecutivos com dor ou 3 ocorrências no mesmo mês
             val eventosComDor = eventosAluno.filter { ev ->
-                ev.tipo.equals("Dor / desconforto", ignoreCase = true) || (ev.intensidade ?: 0) >= 4
+                ev.tipo.equals("Dor / desconforto", ignoreCase = true) || (ev.intensidade
+                    ?: 0) >= 4
             }
             val dorNoMes = eventosComDor.count { ev ->
                 val dMs = parseDataBr(ev.data) ?: return@count false
@@ -6181,7 +6373,10 @@ object CentralAtencaoAnalyzer {
             }
             val doisConsecutivosComDor = eventosAluno.take(2).size == 2 &&
                     eventosAluno.take(2).all { ev ->
-                        ev.tipo.equals("Dor / desconforto", ignoreCase = true) || (ev.intensidade
+                        ev.tipo.equals(
+                            "Dor / desconforto",
+                            ignoreCase = true
+                        ) || (ev.intensidade
                             ?: 0) >= 4
                     }
             val dorIntensa = eventosComDor.any { (it.intensidade ?: 0) >= 8 }
@@ -6264,7 +6459,8 @@ object CentralAtencaoAnalyzer {
 
             // 6. Regra de Proximidade do Vencimento do Treinamento (7 dias antes sem renovação)
             if (treinosAluno.isNotEmpty()) {
-                val treinoMaisRecente = treinosAluno.maxByOrNull { parseDataBr(it.dataFim) ?: 0L }
+                val treinoMaisRecente =
+                    treinosAluno.maxByOrNull { parseDataBr(it.dataFim) ?: 0L }
                 val dataFimMs = treinoMaisRecente?.let { parseDataBr(it.dataFim) }
                 if (treinoMaisRecente != null && dataFimMs != null) {
                     val temRenovacaoPosterior = treinosAluno.any { outro ->
@@ -6355,7 +6551,8 @@ fun TelaCentralAtencao(
 ) {
     val context = LocalContext.current
     val alunos by repository.listarAlunos().collectAsState(initial = emptyList())
-    val todosTreinos by treinoRepository.listarTodosTreinos().collectAsState(initial = emptyList())
+    val todosTreinos by treinoRepository.listarTodosTreinos()
+        .collectAsState(initial = emptyList())
     val eventosStorage = remember { EventoAlunoStorage(context) }
     val diagnosticos = remember(alunos, todosTreinos) {
         val eventos = eventosStorage.listarTodos()
@@ -6562,8 +6759,10 @@ fun TelaCentralAtencao(
             } else {
                 alunosRequeremAcompanhamento.forEach { diag ->
                     val ehPrioridade = diag.classificacaoCalculada == "Prioridade"
-                    val corBadgeFundo = if (ehPrioridade) Color(0xFFFFD9DC) else Color(0xFFFFEAB5)
-                    val corBadgeTexto = if (ehPrioridade) Color(0xFFB42332) else Color(0xFF9A7000)
+                    val corBadgeFundo =
+                        if (ehPrioridade) Color(0xFFFFD9DC) else Color(0xFFFFEAB5)
+                    val corBadgeTexto =
+                        if (ehPrioridade) Color(0xFFB42332) else Color(0xFF9A7000)
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -6624,7 +6823,9 @@ fun TelaCentralAtencao(
                                             .padding(top = 4.dp)
                                             .size(8.dp)
                                             .background(
-                                                color = if (motivo.ehPrioritario) Color(0xFFB42332) else AzulPrincipal,
+                                                color = if (motivo.ehPrioritario) Color(
+                                                    0xFFB42332
+                                                ) else AzulPrincipal,
                                                 shape = CircleShape
                                             )
                                     )
@@ -6704,7 +6905,9 @@ fun TelaLinhaDoTempoAluno(
         withContext(Dispatchers.IO) {
             try {
                 val db = FitCareDatabase.getDatabase(context)
-                FirestoreSyncService(db.usuarioDao(), db).sincronizarEventosAlunosProfessor(context)
+                FirestoreSyncService(db.usuarioDao(), db).sincronizarEventosAlunosProfessor(
+                    context
+                )
             } catch (e: Exception) {
             }
         }
@@ -7951,7 +8154,10 @@ fun TelaEditarAluno(
                             kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
                                 try {
                                     val db = FitCareDatabase.getDatabase(context)
-                                    FirestoreSyncService(db.usuarioDao(), db).sincronizarAlunos()
+                                    FirestoreSyncService(
+                                        db.usuarioDao(),
+                                        db
+                                    ).sincronizarAlunos()
                                 } catch (_: Exception) {
                                 }
                             }
@@ -8283,13 +8489,6 @@ fun TelaTreinos(
                             text = "⌕",
                             color = TextoSecundario,
                             fontSize = 25.sp
-                        )
-                    },
-                    trailingIcon = {
-                        Text(
-                            text = "☷",
-                            color = TextoSecundario,
-                            fontSize = 20.sp
                         )
                     },
                     shape = RoundedCornerShape(13.dp),
@@ -8641,7 +8840,8 @@ fun TelaFormularioTreino(
 
     val recomendacaoFrequencia =
         remember(alunoId, treinoId, dataInicio, dataFim, diasDisponiveisAnamnese) {
-            val fmt = SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).apply { isLenient = false }
+            val fmt =
+                SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).apply { isLenient = false }
             val inicioMs = runCatching { fmt.parse(dataInicio.trim())?.time }.getOrNull()
             // Sem disponibilidade respondida na anamnese não existe meta: não exibe a recomendação
             val metaSemanal = diasDisponiveisAnamnese?.coerceIn(1, 7)
@@ -8649,7 +8849,8 @@ fun TelaFormularioTreino(
             if (inicioMs == null || metaSemanal == null || inicioMs > hojeMs) {
                 null
             } else {
-                val fimMs = runCatching { fmt.parse(dataFim.trim())?.time }.getOrNull() ?: hojeMs
+                val fimMs =
+                    runCatching { fmt.parse(dataFim.trim())?.time }.getOrNull() ?: hojeMs
                 val limiteMs = minOf(hojeMs, fimMs)
                 val diasDecorridos =
                     (((limiteMs - inicioMs) / (24L * 60L * 60L * 1000L)).toInt() + 1).coerceAtLeast(
@@ -8716,7 +8917,8 @@ fun TelaFormularioTreino(
                         }
                     }
 
-                    val pastaVideos = java.io.File(contextoEventos.filesDir, "videos_exercicios")
+                    val pastaVideos =
+                        java.io.File(contextoEventos.filesDir, "videos_exercicios")
                     if (!pastaVideos.exists()) {
                         pastaVideos.mkdirs()
                     }
@@ -9138,8 +9340,10 @@ fun TelaFormularioTreino(
                                                         val expAtual =
                                                             exerciciosExpandidos[atual] ?: false
                                                         val expProx =
-                                                            exerciciosExpandidos[atual + 1] ?: false
-                                                        exerciciosExpandidos[atual + 1] = expAtual
+                                                            exerciciosExpandidos[atual + 1]
+                                                                ?: false
+                                                        exerciciosExpandidos[atual + 1] =
+                                                            expAtual
                                                         exerciciosExpandidos[atual] = expProx
                                                         indiceArrastando = atual + 1
                                                         deslocamentoArrastoY -= alturaLimiteTroca
@@ -9149,8 +9353,10 @@ fun TelaFormularioTreino(
                                                         val expAtual =
                                                             exerciciosExpandidos[atual] ?: false
                                                         val expAnt =
-                                                            exerciciosExpandidos[atual - 1] ?: false
-                                                        exerciciosExpandidos[atual - 1] = expAtual
+                                                            exerciciosExpandidos[atual - 1]
+                                                                ?: false
+                                                        exerciciosExpandidos[atual - 1] =
+                                                            expAtual
                                                         exerciciosExpandidos[atual] = expAnt
                                                         indiceArrastando = atual - 1
                                                         deslocamentoArrastoY += alturaLimiteTroca
@@ -9216,14 +9422,19 @@ fun TelaFormularioTreino(
                                 Text(
                                     text = if (exercicio.videoUrl.isNotBlank()) "▶ Vídeo vinculado" else "Toque para buscar no catálogo",
                                     fontSize = 11.sp,
-                                    color = if (exercicio.videoUrl.isNotBlank()) Color(0xFF2E7D32) else TextoSecundario
+                                    color = if (exercicio.videoUrl.isNotBlank()) Color(
+                                        0xFF2E7D32
+                                    ) else TextoSecundario
                                 )
                             }
 
                             Button(
                                 onClick = { exerciciosExpandidos[index] = !expandido },
                                 shape = RoundedCornerShape(8.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                contentPadding = PaddingValues(
+                                    horizontal = 10.dp,
+                                    vertical = 4.dp
+                                ),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = if (expandido) AzulMuitoClaro else AzulPrincipal,
                                     contentColor = if (expandido) AzulPrincipal else Color.White
@@ -9259,7 +9470,9 @@ fun TelaFormularioTreino(
                         ) {
                             OutlinedTextField(
                                 value = exercicio.series,
-                                onValueChange = { exercicios[index] = exercicio.copy(series = it) },
+                                onValueChange = {
+                                    exercicios[index] = exercicio.copy(series = it)
+                                },
                                 label = { Text("Séries", fontSize = 10.sp) },
                                 singleLine = true,
                                 modifier = Modifier.weight(0.85f)
@@ -9275,7 +9488,9 @@ fun TelaFormularioTreino(
                             )
                             OutlinedTextField(
                                 value = exercicio.carga,
-                                onValueChange = { exercicios[index] = exercicio.copy(carga = it) },
+                                onValueChange = {
+                                    exercicios[index] = exercicio.copy(carga = it)
+                                },
                                 label = { Text("Carga", fontSize = 10.sp) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f)
@@ -9295,15 +9510,11 @@ fun TelaFormularioTreino(
                         // Painel expandido (Catálogo, Nome, Observações/Complemento e Vídeo)
                         if (expandido) {
                             HorizontalDivider(color = AzulMuitoClaro)
-                            OutlinedButton(
-                                onClick = { indiceExercicioCatalogo = index },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("⌕ Buscar no catálogo de exercícios")
-                            }
                             OutlinedTextField(
                                 value = exercicio.nome,
-                                onValueChange = { exercicios[index] = exercicio.copy(nome = it) },
+                                onValueChange = {
+                                    exercicios[index] = exercicio.copy(nome = it)
+                                },
                                 label = { Text("Nome do exercício ") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
@@ -9481,7 +9692,8 @@ fun TelaFormularioTreino(
                                 exercicio.videoUrl.isNotBlank() &&
                                 !exercicio.videoUrl.trim()
                                     .startsWith("http://", ignoreCase = true) &&
-                                !exercicio.videoUrl.trim().startsWith("https://", ignoreCase = true)
+                                !exercicio.videoUrl.trim()
+                                    .startsWith("https://", ignoreCase = true)
                     }
                     if (linkInvalido) {
                         mensagemErro =
@@ -9549,7 +9761,10 @@ fun TelaFormularioTreino(
                                 )
                             }
                             val hojeCargaStr =
-                                SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).format(Date())
+                                SimpleDateFormat(
+                                    "dd/MM/yyyy",
+                                    Locale("pt", "BR")
+                                ).format(Date())
                             val alunoFbIdCarga = withContext(Dispatchers.IO) {
                                 runCatching {
                                     FitCareDatabase.getDatabase(contextoEventos)
@@ -9588,7 +9803,10 @@ fun TelaFormularioTreino(
                             kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
                                 try {
                                     val db = FitCareDatabase.getDatabase(contextoEventos)
-                                    FirestoreSyncService(db.usuarioDao(), db).sincronizarTreinos()
+                                    FirestoreSyncService(
+                                        db.usuarioDao(),
+                                        db
+                                    ).sincronizarTreinos()
                                 } catch (e: Exception) {
                                 }
                             }
@@ -9907,7 +10125,11 @@ fun TelaDetalhesTreino(
                         )
                     }
                 } else {
-                    var videoEmReproducao by remember { mutableStateOf<Pair<String, String>?>(null) }
+                    var videoEmReproducao by remember {
+                        mutableStateOf<Pair<String, String>?>(
+                            null
+                        )
+                    }
                     exercicios.forEachIndexed { index, exercicio ->
                         Card(
                             modifier = Modifier
@@ -9958,7 +10180,8 @@ fun TelaDetalhesTreino(
                                                     exercicio.nome to exercicio.videoUrl
                                             } else {
                                                 try {
-                                                    val arquivo = java.io.File(exercicio.videoUrl)
+                                                    val arquivo =
+                                                        java.io.File(exercicio.videoUrl)
                                                     require(arquivo.exists()) {
                                                         "Arquivo de vídeo não encontrado."
                                                     }
@@ -10022,4 +10245,168 @@ fun TelaDetalhesTreino(
             }
         }
     }
+}
+@Composable
+fun DialogoRecorteCircularFoto(
+    uri: android.net.Uri,
+    onCancelar: () -> Unit,
+    onConfirmar: (android.graphics.Bitmap) -> Unit
+) {
+    val context = LocalContext.current
+    val bitmapOriginal = remember(uri) {
+        runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                val source = android.graphics.ImageDecoder.createSource(context.contentResolver, uri)
+                android.graphics.ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                    decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                    decoder.setTargetSampleSize(2)
+                }
+            } else {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    android.graphics.BitmapFactory.decodeStream(input)
+                }
+            }
+        }.getOrNull()
+    }
+
+    var escala by remember { mutableFloatStateOf(1f) }
+    var offsetX by remember { mutableFloatStateOf(0f) }
+    var offsetY by remember { mutableFloatStateOf(0f) }
+    val tamanhoCaixaDp = 260.dp
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val tamanhoCaixaPx = with(density) { tamanhoCaixaDp.toPx() }
+
+    AlertDialog(
+        onDismissRequest = onCancelar,
+        title = {
+            Text(
+                text = "Mover e redimensionar",
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp,
+                modifier = Modifier.fillMaxWidth(),
+                textAlign = TextAlign.Center
+            )
+        },
+        text = {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (bitmapOriginal == null) {
+                    Text("Não foi possível carregar a imagem.")
+                } else {
+                    val imgBitmap = remember(bitmapOriginal) { bitmapOriginal.asImageBitmap() }
+                    val proporcao = bitmapOriginal.width.toFloat() / bitmapOriginal.height.toFloat()
+                    val baseW = if (proporcao >= 1f) tamanhoCaixaPx * proporcao else tamanhoCaixaPx
+                    val baseH = if (proporcao >= 1f) tamanhoCaixaPx else tamanhoCaixaPx / proporcao
+
+                    Box(
+                        modifier = Modifier
+                            .size(tamanhoCaixaDp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.Black)
+                            .pointerInput(Unit) {
+                                detectDragGestures { change, dragAmount ->
+                                    change.consume()
+                                    val maxOffX = ((baseW * escala - tamanhoCaixaPx) / 2f).coerceAtLeast(0f)
+                                    val maxOffY = ((baseH * escala - tamanhoCaixaPx) / 2f).coerceAtLeast(0f)
+                                    offsetX = (offsetX + dragAmount.x).coerceIn(-maxOffX, maxOffX)
+                                    offsetY = (offsetY + dragAmount.y).coerceIn(-maxOffY, maxOffY)
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Image(
+                            bitmap = imgBitmap,
+                            contentDescription = "Ajustar foto",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(
+                                    width = with(density) { baseW.toDp() },
+                                    height = with(density) { baseH.toDp() }
+                                )
+                                .graphicsLayer {
+                                    scaleX = escala
+                                    scaleY = escala
+                                    translationX = offsetX
+                                    translationY = offsetY
+                                }
+                        )
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val path = androidx.compose.ui.graphics.Path().apply {
+                                addRect(androidx.compose.ui.geometry.Rect(0f, 0f, size.width, size.height))
+                                addOval(androidx.compose.ui.geometry.Rect(0f, 0f, size.width, size.height))
+                                fillType = androidx.compose.ui.graphics.PathFillType.EvenOdd
+                            }
+                            drawPath(path = path, color = Color.Black.copy(alpha = 0.62f))
+                            drawCircle(
+                                color = Color.White.copy(alpha = 0.8f),
+                                radius = size.minDimension / 2f,
+                                style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.dp.toPx())
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("Zoom", fontSize = 12.sp, color = TextoSecundario)
+                        Slider(
+                            value = escala,
+                            onValueChange = { novaEscala ->
+                                escala = novaEscala
+                                val maxOffX = ((baseW * escala - tamanhoCaixaPx) / 2f).coerceAtLeast(0f)
+                                val maxOffY = ((baseH * escala - tamanhoCaixaPx) / 2f).coerceAtLeast(0f)
+                                offsetX = offsetX.coerceIn(-maxOffX, maxOffX)
+                                offsetY = offsetY.coerceIn(-maxOffY, maxOffY)
+                            },
+                            valueRange = 1f..3f,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Text(
+                        text = "Arraste a foto para centralizar no círculo",
+                        fontSize = 11.sp,
+                        color = TextoSecundario
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = bitmapOriginal != null,
+                onClick = {
+                    val bmp = bitmapOriginal ?: return@TextButton
+                    val proporcao = bmp.width.toFloat() / bmp.height.toFloat()
+                    val baseW = if (proporcao >= 1f) tamanhoCaixaPx * proporcao else tamanhoCaixaPx
+                    val baseH = if (proporcao >= 1f) tamanhoCaixaPx else tamanhoCaixaPx / proporcao
+                    val visW = baseW * escala
+                    val visH = baseH * escala
+
+                    val leftFrac = (((visW - tamanhoCaixaPx) / 2f - offsetX) / visW).coerceIn(0f, 1f)
+                    val topFrac = (((visH - tamanhoCaixaPx) / 2f - offsetY) / visH).coerceIn(0f, 1f)
+                    val sizeFracW = (tamanhoCaixaPx / visW).coerceIn(0.05f, 1f - leftFrac)
+                    val sizeFracH = (tamanhoCaixaPx / visH).coerceIn(0.05f, 1f - topFrac)
+
+                    val cropX = (leftFrac * bmp.width).toInt().coerceIn(0, bmp.width - 1)
+                    val cropY = (topFrac * bmp.height).toInt().coerceIn(0, bmp.height - 1)
+                    val cropW = (sizeFracW * bmp.width).toInt().coerceIn(1, bmp.width - cropX)
+                    val cropH = (sizeFracH * bmp.height).toInt().coerceIn(1, bmp.height - cropY)
+
+                    val recortado = android.graphics.Bitmap.createBitmap(bmp, cropX, cropY, cropW, cropH)
+                    val final160 = android.graphics.Bitmap.createScaledBitmap(recortado, 160, 160, true)
+                    onConfirmar(final160)
+                }
+            ) {
+                Text("Escolher", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onCancelar) {
+                Text("Cancelar")
+            }
+        }
+    )
 }

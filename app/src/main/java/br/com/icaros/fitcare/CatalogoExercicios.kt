@@ -15,6 +15,7 @@ import androidx.compose.ui.unit.sp
 import org.json.JSONArray
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 
 data class ItemCatalogoExercicio(
     val nome: String,
@@ -87,17 +88,23 @@ object CatalogoExerciciosStorage {
         prefsVideos.edit().putString(chave, videoUrl.trim()).apply()
     }
 
-    val GRUPOS_MUSCULARES = listOf(
+    val GRUPOS_MUSCULARES_DISPONIVEIS = listOf(
         "Peito",
         "Costas",
-        "Pernas",
-        "Glúteos e Quadril",
         "Ombros",
         "Bíceps",
         "Tríceps",
-        "Abdômen e Core",
-        "Mobilidade e Alongamento",
-        "Cardio e Funcional"
+        "Antebraço",
+        "Quadríceps",
+        "Posterior",
+        "Glúteos",
+        "Panturrilha",
+        "Abdômen / Core",
+        "Cardio / Aeróbico",
+        "Mobilidade",
+        "Alongamento",
+        "Estabilidade",
+        "Funcional"
     )
 
     fun editarExercicioCompleto(
@@ -165,20 +172,6 @@ object CatalogoExerciciosStorage {
                 "dorsal"
             ) -> "Costas"
 
-            n.contains("agachamento") || n.contains("leg press") || n.contains("extensora") || n.contains(
-                "flexora"
-            ) || n.contains("avanço") || n.contains("afundo") || n.contains("passada") || n.contains(
-                "hack"
-            ) || n.contains("squat") || n.contains("stiff") || n.contains("terra") || n.contains("deadlift") || n.contains(
-                "panturrilha"
-            ) || n.contains("tibial") -> "Pernas"
-
-            n.contains("glúteo") || n.contains("glute") || n.contains("elevação pélvica") || n.contains(
-                "elevação de quadril"
-            ) || n.contains("abdução") || n.contains("abdutora") || n.contains("adutora") || n.contains(
-                "extensão quadril"
-            ) || n.contains("extensão de quadril") || n.contains("3 apoios") || n.contains("ponte") -> "Glúteos e Quadril"
-
             n.contains("desenvolvimento") || n.contains("elevação lateral") || n.contains("elevação frontal") || n.contains(
                 "ombro"
             ) || n.contains("encolhimento") -> "Ombros"
@@ -187,13 +180,30 @@ object CatalogoExerciciosStorage {
             n.contains("tríceps") || n.contains("triceps") || n.contains("paralela") -> "Tríceps"
             n.contains("abdominal") || n.contains("abd ") || n.contains("abdm") || n.contains("prancha") || n.contains(
                 "isometria em l"
-            ) || n.contains("v-up") || n.contains("core") || n.contains("lombar") || n.contains("perdigueiro") -> "Abdômen e Core"
+            ) || n.contains("v-up") || n.contains("core") || n.contains("lombar") || n.contains("perdigueiro") -> "Abdômen / Core"
 
-            n.contains("alongamento") || n.contains("mobilidade") || n.contains("mob ") || n.contains(
-                "mob."
-            ) || n.contains("liberação") -> "Mobilidade e Alongamento"
+            // panturrilha
+            n.contains("panturrilha") || n.contains("tibial") || n.contains("gêmeos") || n.contains("sóleo") -> "Panturrilha"
 
-            else -> "Cardio e Funcional"
+            // posterior
+            n.contains("flexora") || n.contains("stiff") || n.contains("terra") || n.contains("deadlift") || n.contains("posterior") -> "Posterior"
+
+            // quadriceps
+            n.contains("agachamento") || n.contains("leg press") || n.contains("extensora") || n.contains("avanço") || n.contains("afundo") || n.contains("passada") || n.contains("hack") || n.contains("squat") -> "Quadríceps"
+
+            // glúteos
+            n.contains("glúteo") || n.contains("glute") || n.contains("elevação pélvica") || n.contains("elevação de quadril") || n.contains("abdução") || n.contains("abdutora") || n.contains("adutora") || n.contains("extensão quadril") || n.contains("extensão de quadril") || n.contains("3 apoios") || n.contains("ponte") -> "Glúteos"
+
+            // estabilidade
+            n.contains("estabilidade") || n.contains("equilíbrio") || n.contains("bosu") || n.contains("balance disc") -> "Estabilidade"
+
+            // mobilidade
+            n.contains("mobilidade") || n.contains("mob ") || n.contains("mob.") -> "Mobilidade"
+
+            // alongamento
+            n.contains("alongamento") || n.contains("liberação") -> "Alongamento"
+
+            else -> "Cardio / Aeróbico"
         }
     }
 
@@ -851,6 +861,8 @@ fun DialogoCatalogoExercicios(
     onDismiss: () -> Unit,
     onSelecionarItem: (ItemCatalogoExercicio) -> Unit
 ) {
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     var busca by remember { mutableStateOf("") }
     var grupoFiltro by remember { mutableStateOf("Todos") }
     var listaCatalogo by remember {
@@ -862,7 +874,7 @@ fun DialogoCatalogoExercicios(
     }
     var novoPersonalizado by remember { mutableStateOf("") }
 
-    val grupos = remember { listOf("Todos") + CatalogoExerciciosStorage.GRUPOS_MUSCULARES }
+    val grupos = remember { listOf("Todos") + CatalogoExerciciosStorage.GRUPOS_MUSCULARES_DISPONIVEIS }
 
     val filtrados = remember(busca, grupoFiltro, listaCatalogo) {
         val termo = busca.trim()
@@ -974,7 +986,11 @@ fun DialogoCatalogoExercicios(
                                         )
                                     }
                                     Button(
-                                        onClick = { onSelecionarItem(item) },
+                                        onClick = {
+                                            focusManager.clearFocus()
+                                            keyboardController?.hide()
+                                            onSelecionarItem(item)
+                                        },
                                         contentPadding = PaddingValues(
                                             horizontal = 10.dp,
                                             vertical = 4.dp
@@ -1009,12 +1025,13 @@ fun DialogoCatalogoExercicios(
                     Button(
                         onClick = {
                             if (novoPersonalizado.isNotBlank()) {
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
                                 CatalogoExerciciosStorage.adicionarPersonalizado(
                                     context,
                                     novoPersonalizado
                                 )
-                                listaCatalogo =
-                                    CatalogoExerciciosStorage.listarTodosItens(context)
+                                listaCatalogo = CatalogoExerciciosStorage.listarTodosItens(context)
                                 val criado = listaCatalogo.firstOrNull {
                                     it.nome.equals(novoPersonalizado.trim(), ignoreCase = true)
                                 }
@@ -1179,11 +1196,19 @@ fun TelaGerenciarExercicios(
                     val temVideo = item.videoUrl.isNotBlank()
                     val tipoVid = if (item.videoUrl.startsWith("/")) "LOCAL" else "LINK"
                     Card(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable {
+                                exercicioEditando = item
+                                nomeEditandoInput = item.nome
+                                categoriaEditandoInput = item.grupo
+                                urlVideoInput = item.videoUrl
+                                erroUrl = ""
+                            },
+                        shape = RoundedCornerShape(14.dp),
                         colors = CardDefaults.cardColors(
-                            containerColor = if (temaEscuroAtivoState) androidx.compose.ui.graphics.Color(
-                                0xFF172331
-                            ) else androidx.compose.ui.graphics.Color.White
+                            containerColor = if (temaEscuroAtivoState) androidx.compose.ui.graphics.Color(0xFF172331) else androidx.compose.ui.graphics.Color.White
                         ),
                         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
                     ) {
@@ -1225,22 +1250,6 @@ fun TelaGerenciarExercicios(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
                                 ) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            exercicioEditando = item
-                                            nomeEditandoInput = item.nome
-                                            categoriaEditandoInput = item.grupo
-                                            urlVideoInput = item.videoUrl
-                                            erroUrl = ""
-                                        },
-                                        contentPadding = PaddingValues(
-                                            horizontal = 12.dp,
-                                            vertical = 4.dp
-                                        ),
-                                        modifier = Modifier.height(34.dp)
-                                    ) {
-                                        Text("Editar", fontSize = 12.sp)
-                                    }
                                     OutlinedButton(
                                         onClick = { exercicioExcluindo = item },
                                         contentPadding = PaddingValues(
@@ -1325,8 +1334,8 @@ fun TelaGerenciarExercicios(
                     androidx.compose.foundation.lazy.LazyRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        items(CatalogoExerciciosStorage.GRUPOS_MUSCULARES.size) { gIdx ->
-                            val grp = CatalogoExerciciosStorage.GRUPOS_MUSCULARES[gIdx]
+                        items(CatalogoExerciciosStorage.GRUPOS_MUSCULARES_DISPONIVEIS.size) { gIdx ->
+                            val grp = CatalogoExerciciosStorage.GRUPOS_MUSCULARES_DISPONIVEIS[gIdx]
                             FilterChip(
                                 selected = categoriaEditandoInput == grp,
                                 onClick = { categoriaEditandoInput = grp },
