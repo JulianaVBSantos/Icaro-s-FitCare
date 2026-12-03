@@ -1,5 +1,9 @@
 package br.com.icaros.fitcare
 
+import androidx.compose.foundation.Image
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextAlign
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
@@ -360,23 +364,63 @@ fun TelaAreaAluno(
     val macrociclosAluno by macrociclosFlow.collectAsState(initial = emptyList())
 
     var dadosPeriodizacaoRemota by remember(idAluno) { mutableStateOf<Map<String, Any>?>(null) }
-    LaunchedEffect(idAluno) {
+    var infoProfessor by remember(idAluno) { mutableStateOf<Pair<String, String?>>("" to null) }
+    LaunchedEffect(idAluno, emailSalvoAluno) {
         if (idAluno != null && idAluno > 0L) {
             withContext(Dispatchers.IO) {
                 try {
+                    val dbFs = FirebaseFirestore.getInstance()
                     val alunoEnt = db.alunoDao().buscarPorIdDireto(idAluno)
-                    val fbId = alunoEnt?.firebaseId
-                    if (!fbId.isNullOrBlank()) {
-                        val doc = FirebaseFirestore.getInstance()
-                            .collection("alunos")
-                            .document(fbId)
-                            .collection("periodizacao")
-                            .document("atual")
-                            .get()
-                            .await()
-                        if (doc.exists()) {
-                            dadosPeriodizacaoRemota = doc.data
+                    var fbId = alunoEnt?.firebaseId.orEmpty()
+                    var alunoDocSnap = if (fbId.isNotBlank()) {
+                        runCatching { dbFs.collection("alunos").document(fbId).get().await() }.getOrNull()
+                    } else null
+
+                    if ((alunoDocSnap == null || !alunoDocSnap.exists()) && emailSalvoAluno.isNotBlank()) {
+                        val querySnap = runCatching {
+                            dbFs.collection("alunos")
+                                .whereEqualTo("email", emailSalvoAluno.trim().lowercase(Locale.ROOT))
+                                .limit(1)
+                                .get()
+                                .await()
+                        }.getOrNull()
+                        alunoDocSnap = querySnap?.documents?.firstOrNull()
+                        if (alunoDocSnap != null && alunoDocSnap.exists()) {
+                            fbId = alunoDocSnap.id
                         }
+                    }
+
+                    if (fbId.isNotBlank()) {
+                        val docPer = runCatching {
+                            dbFs.collection("alunos")
+                                .document(fbId)
+                                .collection("periodizacao")
+                                .document("atual")
+                                .get()
+                                .await()
+                        }.getOrNull()
+                        if (docPer != null && docPer.exists()) {
+                            dadosPeriodizacaoRemota = docPer.data
+                        }
+                    }
+
+                    if (alunoDocSnap != null && alunoDocSnap.exists()) {
+                        var nomeProf = alunoDocSnap.getString("nomeProfessor").orEmpty()
+                        var fotoProf = alunoDocSnap.getString("fotoProfessorBase64")
+                        val profUid = alunoDocSnap.getString("professorUid").orEmpty()
+                        if ((nomeProf.isBlank() || fotoProf.isNullOrBlank()) && profUid.isNotBlank()) {
+                            val profSnap = runCatching {
+                                dbFs.collection("usuarios")
+                                    .document(profUid)
+                                    .get()
+                                    .await()
+                            }.getOrNull()
+                            if (profSnap != null && profSnap.exists()) {
+                                if (nomeProf.isBlank()) nomeProf = profSnap.getString("nome").orEmpty()
+                                if (fotoProf.isNullOrBlank()) fotoProf = profSnap.getString("fotoPerfilBase64")
+                            }
+                        }
+                        infoProfessor = nomeProf to fotoProf
                     }
                 } catch (_: Exception) {
                 }
@@ -509,7 +553,47 @@ fun TelaAreaAluno(
         Triple("treino${tr.id}_$hash", "Treino / exercício atualizado: ${tr.nome}", desc)
     }
     val todasNotificacoesAluno = notifAnamnesesAluno + notifTreinosAluno
+
     val naoLidasAluno = todasNotificacoesAluno.filter { (chave, _, _) -> chave !in idsLidasAluno }
+    androidx.activity.compose.BackHandler(
+        enabled = anamneseSelecionadaId != null || treinoSelecionadoAlunoId != null || abaAtualAluno != "DASHBOARD"
+    ) {
+        when {
+            anamneseSelecionadaId != null -> {
+                scope.launch {
+                    aguardarSalvamentos()
+                    anamneseSelecionadaId = null
+                    mensagemErro = ""
+                }
+            }
+            treinoSelecionadoAlunoId != null -> {
+                treinoSelecionadoAlunoId = null
+            }
+            abaAtualAluno != "DASHBOARD" -> {
+                abaAtualAluno = "DASHBOARD"
+            }
+        }
+    }
+    var ultimoToqueVoltarAlunoMs by remember { mutableLongStateOf(0L) }
+    val activityAluno = context as? android.app.Activity
+
+    androidx.activity.compose.BackHandler(
+        enabled = anamneseSelecionadaId == null &&
+                treinoSelecionadoAlunoId == null &&
+                abaAtualAluno == "DASHBOARD"
+    ) {
+        val agora = System.currentTimeMillis()
+        if (agora - ultimoToqueVoltarAlunoMs < 2000L) {
+            activityAluno?.finish()
+        } else {
+            ultimoToqueVoltarAlunoMs = agora
+            Toast.makeText(
+                context,
+                "Clique em voltar novamente para fechar o aplicativo",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
     LaunchedEffect(anamneseSelecionadaId, idAluno) {
         val id = anamneseSelecionadaId
         val idDoAluno = idAluno
@@ -616,6 +700,75 @@ fun TelaAreaAluno(
             ?.takeIf { it.isNotBlank() && !it.contains("@") }
             ?.substringBefore(" ")
             .orEmpty()
+        val (nomeProfessor, fotoProfBase64) = infoProfessor
+        if (nomeProfessor.isNotBlank() || !fotoProfBase64.isNullOrBlank()) {
+            val bitmapProf = remember(fotoProfBase64) {
+                fotoProfBase64?.takeIf { it.isNotBlank() }?.let { b64 ->
+                    runCatching {
+                        val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                    }.getOrNull()
+                }
+            }
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 22.dp, vertical = 10.dp),
+                shape = RoundedCornerShape(16.dp),
+                color = corCartao,
+                shadowElevation = 2.dp
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(60.dp)
+                            .clip(CircleShape)
+                            .background(corCardSecundario),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (bitmapProf != null) {
+                            Image(
+                                bitmap = bitmapProf,
+                                contentDescription = "Foto do personal",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Filled.Person,
+                                contentDescription = null,
+                                tint = corDestaque,
+                                modifier = Modifier.size(32.dp)
+                            )
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "SEU PERSONAL",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.8.sp,
+                            color = corDestaque
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = nomeProfessor.ifBlank { "Personal Trainer" },
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = corTextoPrincipal,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
