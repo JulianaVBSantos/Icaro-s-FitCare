@@ -80,13 +80,14 @@ service cloud.firestore {
     // USUÁRIOS, MODELOS DE ANAMNESE E DISPOSITIVOS
     match /usuarios/{usuarioId} {
 
-      // O próprio usuário só atualiza o token de notificação.
-      // Não pode mudar perfil nem ativo.
-      allow update: if autenticado()
-        && request.auth.uid == usuarioId
-        && request.resource.data.diff(resource.data)
-          .affectedKeys()
-          .hasOnly(['fcmToken', 'fcmUpdatedAt']);
+    // O próprio usuário só atualiza o token de notificação ou a própria foto de perfil.
+    // Não pode mudar perfil nem ativo.
+        allow update: if autenticado()
+            && request.auth.uid == usuarioId
+            && request.resource.data.diff(resource.data)
+                .affectedKeys()
+                .hasOnly(['fcmToken', 'fcmUpdatedAt', 'fotoPerfilBase64']);
+
 
       // A leitura do próprio documento NÃO exige professorAtivo(), para o app
       // conseguir detectar que a conta foi bloqueada.
@@ -349,6 +350,8 @@ service cloud.firestore {
           );
       }
     }
+
+
 
     // BLOQUEIO PADRÃO
     match /{document=**} {

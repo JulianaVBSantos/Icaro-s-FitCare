@@ -2814,23 +2814,32 @@ fun TelaDashboard(
                     uriFotoParaAjustar = uri
                 }
             }
-            LaunchedEffect(Unit) {
-                val uid = FirebaseAuth.getInstance().currentUser?.uid
-                if (!uid.isNullOrBlank()) {
+            LaunchedEffect(uidProfAtual) {
+                if (uidProfAtual.isNotBlank()) {
                     try {
-                        val doc = FirebaseFirestore.getInstance()
-                            .collection("usuarios")
-                            .document(uid)
+                        val dbFs = FirebaseFirestore.getInstance()
+                        val doc = dbFs.collection("usuarios")
+                            .document(uidProfAtual)
                             .get()
                             .await()
                         val nomeFirestore = doc.getString("nome")?.trim().orEmpty()
                         if (nomeFirestore.isNotBlank() && nomeRealProfessor.isBlank()) {
                             nomeRealProfessor = nomeFirestore
                         }
-                        val fotoRemota = doc.getString("fotoPerfilBase64")
+                        var fotoRemota = doc.getString("fotoPerfilBase64")
+                        if (fotoRemota.isNullOrBlank()) {
+                            val alunoFallback = runCatching {
+                                dbFs.collection("alunos")
+                                    .whereEqualTo("professorUid", uidProfAtual)
+                                    .limit(1)
+                                    .get()
+                                    .await()
+                            }.getOrNull()?.documents?.firstOrNull()
+                            fotoRemota = alunoFallback?.getString("fotoProfessorBase64")
+                        }
                         if (!fotoRemota.isNullOrBlank()) {
                             fotoProfBase64 = fotoRemota
-                            prefsProf.edit().putString("foto_prof_b64_$uid", fotoRemota).apply()
+                            prefsProf.edit().putString("foto_prof_b64_$uidProfAtual", fotoRemota).apply()
                         }
                     } catch (_: Exception) {
                     }
