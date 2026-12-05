@@ -1042,6 +1042,26 @@ class FirestoreSyncService(
         }
     }
 
+    suspend fun excluirTreinoRemoto(treino: TreinoEntity) {
+        val aluno = database.alunoDao().buscarPorIdDireto(treino.alunoId) ?: return
+        val alunoFbId = aluno.firebaseId?.takeIf { it.isNotBlank() } ?: return
+        val colecaoTreinos = FirebaseFirestore.getInstance()
+            .collection("alunos")
+            .document(alunoFbId)
+            .collection("treinos")
+
+        val snap = colecaoTreinos.get().await()
+        for (doc in snap.documents) {
+            val nomeDoc = doc.getString("nome").orEmpty().trim()
+            val inicioDoc = doc.getString("dataInicio").orEmpty().trim()
+            if (nomeDoc.equals(treino.nome.trim(), ignoreCase = true) &&
+                (inicioDoc.isBlank() || inicioDoc == treino.dataInicio.trim())
+            ) {
+                doc.reference.delete().await()
+            }
+        }
+    }
+
     suspend fun sincronizarEventosAlunosProfessor(context: android.content.Context): Boolean {
         val firebaseUser = firebaseAuth.currentUser ?: return false
         val uid = firebaseUser.uid

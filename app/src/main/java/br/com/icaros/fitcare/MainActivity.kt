@@ -1,5 +1,11 @@
 package br.com.icaros.fitcare
 
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withTimeoutOrNull
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.horizontalScroll
@@ -342,7 +348,8 @@ enum class AppScreen {
     CadastroAdminInicial,
     Periodizacao,
     GerenciarExercicios,
-    ProgressaoCarga
+    ProgressaoCarga,
+    BibliotecaProgramas
 }
 
 @Composable
@@ -702,6 +709,8 @@ fun FitCareApp(
                 perfilSelecionado = null
             } else {
                 tela = when (tela) {
+                    AppScreen.BibliotecaProgramas -> AppScreen.Treinos
+
                     AppScreen.CadastroAdminInicial, AppScreen.CadastroProfessor -> {
                         perfilSelecionado = null
                         AppScreen.Login
@@ -874,6 +883,14 @@ fun FitCareApp(
                         } else {
                             tela = AppScreen.PerfilAluno
                         }
+                    }
+
+                    AppScreen.BibliotecaProgramas -> {
+                        TelaBibliotecaProgramasTreino(
+                            repository = repository,
+                            treinoRepository = treinoRepository,
+                            onVoltar = { tela = AppScreen.Treinos }
+                        )
                     }
 
                     AppScreen.CadastroAdminInicial -> {
@@ -1268,6 +1285,7 @@ fun FitCareApp(
 
                     AppScreen.Treinos -> {
                         TelaTreinos(
+                            onAbrirBiblioteca = { tela = AppScreen.BibliotecaProgramas },
                             repository = repository,
                             treinoRepository = treinoRepository,
                             onVoltar = {
@@ -3134,8 +3152,10 @@ fun TelaDashboard(
                     val idsAlunosProfessor = alunos.map { it.id }.toSet()
                     val eventosTreinoCarteira = todosEventos.filter { ev ->
                         ev.alunoId in idsAlunosProfessor &&
-                                ev.tipo.equals("Treino", ignoreCase = true)
+                                ev.tipo.equals("Treino", ignoreCase = true) &&
+                                ev.titulo.startsWith("Treino concluído", ignoreCase = true)
                     }
+
                     val frequenciaSemanalGeral = eventosTreinoCarteira.count { ev ->
                         val dataMs = runCatching { fmt.parse(ev.data)?.time }.getOrNull() ?: 0L
                         dataMs in inicioSemanaMs..hojeMs
@@ -6504,16 +6524,19 @@ object CentralAtencaoAnalyzer {
                 }
             }
 
-            // 5. Regra de Ausência de Contato: 10 dias consecutivos sem contato ou ação
-            val ultimoContatoMs = eventosAluno.firstOrNull()?.let { parseDataBr(it.data) }
+            // 5. Regra de Inatividade: 30+ dias sem realizar treinos
+            val ultimoTreinoMs = eventosAluno
+                .filter { it.tipo.equals("Treino", ignoreCase = true) }
+                .firstOrNull()?.let { parseDataBr(it.data) }
                 ?: parseDataBr(aluno.dataCadastro)
-            if (ultimoContatoMs != null && (hojeMs - ultimoContatoMs) >= 10 * diaMs) {
-                val diasSemContato = ((hojeMs - ultimoContatoMs) / diaMs).toInt()
+            val ehInativo = ultimoTreinoMs != null && (hojeMs - ultimoTreinoMs) >= 30 * diaMs
+            if (ehInativo) {
+                val diasInativo = ((hojeMs - ultimoTreinoMs!!) / diaMs).toInt()
                 motivos.add(
                     MotivoAcompanhamento(
-                        categoria = "Sem contato",
-                        titulo = "Ausência de contato / acompanhamento",
-                        descricao = "$diasSemContato dias consecutivos sem registro de contato ou ação.",
+                        categoria = "Inativo",
+                        titulo = "Aluno inativo (+30 dias sem treinar)",
+                        descricao = "$diasInativo dias consecutivos sem realizar exercícios.",
                         ehPrioritario = false
                     )
                 )
@@ -6640,17 +6663,19 @@ fun TelaCentralAtencao(
         }
     }
     var filtroSituacao by remember { mutableStateOf("Todos") }
+
     val filtrosDisponiveis = listOf(
         "Todos",
         "Prioridade",
         "Atenção",
         "Baixa frequência",
-        "Dor",
+        "Dor / Clínico",
         "Avaliação",
         "Vencimento",
-        "Sem contato",
-        "Clínico"
+        "Inativo",
+        "Ativo"
     )
+
     val alunosRequeremAcompanhamento = remember(diagnosticos, filtroSituacao) {
         val comparador =
             Comparator { a: DiagnosticoAcompanhamentoAluno, b: DiagnosticoAcompanhamentoAluno ->
@@ -6676,6 +6701,11 @@ fun TelaCentralAtencao(
             "Todos" -> base
             "Prioridade" -> base.filter { it.classificacaoCalculada == "Prioridade" }
             "Atenção" -> base.filter { it.classificacaoCalculada == "Atenção" }
+            "Ativo" -> diagnosticos.filter { d -> d.motivos.none { it.categoria == "Inativo" } }.sortedWith(comparador)
+            "Inativo" -> diagnosticos.filter { d -> d.motivos.any { it.categoria == "Inativo" } }.sortedWith(comparador)
+            "Em alerta" -> diagnosticos.filter { d ->
+                d.motivos.any { it.categoria == "Vencimento" || it.categoria == "Baixa frequência" }
+            }.sortedWith(comparador)
             else -> base.filter { diag ->
                 diag.motivos.any { it.categoria.equals(filtroSituacao, ignoreCase = true) }
             }
@@ -6683,6 +6713,10 @@ fun TelaCentralAtencao(
     }
     val qtdPrioridade = diagnosticos.count { it.classificacaoCalculada == "Prioridade" }
     val qtdAtencao = diagnosticos.count { it.classificacaoCalculada == "Atenção" }
+    val qtdEmAlerta = diagnosticos.count { d ->
+        d.motivos.any { it.categoria == "Vencimento" || it.categoria == "Baixa frequência" }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -6752,15 +6786,16 @@ fun TelaCentralAtencao(
                 DashboardIndicador(
                     modifier = Modifier
                         .weight(1f)
-                        .clickable { filtroSituacao = "Todos" },
+                        .clickable { filtroSituacao = "Em alerta" },
                     titulo = "Em alerta",
-                    valor = (qtdPrioridade + qtdAtencao).toString(),
+                    valor = qtdEmAlerta.toString(),
                     corFundo = AzulMuitoClaro,
                     corTexto = AzulPrincipal
                 )
             }
             Spacer(modifier = Modifier.height(14.dp))
-// Filtros por categoria e classificação
+
+            // Filtros por categoria e classificação
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 filtrosDisponiveis.chunked(3).forEach { linhaFiltros ->
                     Row(
@@ -8372,10 +8407,16 @@ fun TelaTreinos(
     onAlunos: () -> Unit,
     onSelecionarTreino: (br.com.icaros.fitcare.data.TreinoEntity) -> Unit,
     onNovoTreino: () -> Unit,
+    onAbrirBiblioteca: () -> Unit = {},
     onExercicios: () -> Unit = {}
 ) {
-    var pesquisa by remember {
-        mutableStateOf("")
+    val context = LocalContext.current
+    var pesquisa by remember { mutableStateOf("") }
+    var filtroSituacaoTreino by remember { mutableStateOf("Todos") }
+    var mostrarMenuFiltroSituacao by remember { mutableStateOf(false) }
+
+    val programasBiblioteca = remember(context) {
+        BibliotecaProgramasStorage.listarTodos(context)
     }
     val treinos by treinoRepository
         .listarTodosTreinos()
@@ -8383,11 +8424,9 @@ fun TelaTreinos(
     val alunos by repository
         .listarAlunos()
         .collectAsState(initial = emptyList())
+
     val formatoData = remember {
-        java.text.SimpleDateFormat(
-            "dd/MM/yyyy",
-            java.util.Locale("pt", "BR")
-        ).apply {
+        java.text.SimpleDateFormat("dd/MM/yyyy", java.util.Locale("pt", "BR")).apply {
             isLenient = false
         }
     }
@@ -8421,29 +8460,43 @@ fun TelaTreinos(
     }
     val treinosAVencer = treinos.count { treino ->
         val dataFim = converterData(treino.dataFim)
-        dataFim != null &&
-                !dataFim.before(hoje) &&
-                !dataFim.after(limiteVencimento)
+        dataFim != null && !dataFim.before(hoje) && !dataFim.after(limiteVencimento)
     }
     val treinosVencidos = treinos.count { treino ->
         val dataFim = converterData(treino.dataFim)
         dataFim != null && dataFim.before(hoje)
     }
-    val treinosFiltrados = treinos.filter { treino ->
-        val nomeAluno = alunos
-            .firstOrNull { aluno ->
-                aluno.id == treino.alunoId
+
+    // Só exibe resultados filtrados quando o professor busca por texto ou escolhe uma situação específica
+    val exibindoFiltroEspecifico = pesquisa.isNotBlank() || filtroSituacaoTreino != "Todos"
+    val treinosFiltrados = remember(treinos, alunos, pesquisa, filtroSituacaoTreino) {
+        if (!exibindoFiltroEspecifico) emptyList()
+        else treinos.filter { treino ->
+            val nomeAluno = alunos.firstOrNull { it.id == treino.alunoId }?.nome.orEmpty()
+            val okBusca = nomeAluno.contains(pesquisa, ignoreCase = true) ||
+                    treino.nome.contains(pesquisa, ignoreCase = true)
+
+            val dataFim = treino.dataFim.trim()
+            val dataFimConv = converterData(dataFim)
+            val situacao = when {
+                dataFim.isBlank() -> "Sem prazo"
+                dataFimConv == null -> "Data inválida"
+                dataFimConv.before(hoje) -> "Vencido"
+                !dataFimConv.after(limiteVencimento) -> "A vencer (7 dias)"
+                else -> "Ativo"
             }
-            ?.nome
-            .orEmpty()
-        nomeAluno.contains(
-            pesquisa,
-            ignoreCase = true
-        ) || treino.nome.contains(
-            pesquisa,
-            ignoreCase = true
-        )
+
+            val okSituacao = when (filtroSituacaoTreino) {
+                "Todos" -> true
+                "Ativo" -> situacao == "Ativo" || situacao == "A vencer (7 dias)"
+                else -> situacao == filtroSituacaoTreino
+            }
+            okBusca && okSituacao
+        }.sortedBy { treino ->
+            converterData(treino.dataFim.trim())?.time ?: Long.MAX_VALUE
+        }
     }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -8454,10 +8507,7 @@ fun TelaTreinos(
                 .fillMaxWidth()
                 .background(
                     brush = Brush.verticalGradient(
-                        colors = listOf(
-                            CabecalhoTopoClaro,
-                            CabecalhoBaseClaro
-                        )
+                        colors = listOf(CabecalhoTopoClaro, CabecalhoBaseClaro)
                     )
                 )
                 .statusBarsPadding()
@@ -8468,9 +8518,7 @@ fun TelaTreinos(
                     .align(Alignment.CenterStart)
                     .padding(start = 12.dp)
             ) {
-                BotaoVoltarPadrao(
-                    onVoltar = onVoltar
-                )
+                BotaoVoltarPadrao(onVoltar = onVoltar)
             }
             LogoFitCarePadrao(
                 modifier = Modifier.align(Alignment.Center),
@@ -8478,315 +8526,320 @@ fun TelaTreinos(
                 altura = 62.dp
             )
         }
+
         Column(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 14.dp)
         ) {
-            Column(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(
-                        horizontal = 18.dp,
-                        vertical = 14.dp
-                    )
+                    .padding(bottom = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(
-                            text = "Treinos",
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = TextoPrincipal
-                        )
-                        Text(
-                            text = "Gerencie os planejamentos dos seus alunos.",
-                            color = TextoSecundario,
-                            fontSize = 13.sp
-                        )
-                    }
-                    Button(
-                        onClick = onNovoTreino,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFFDDF4E3)
-                        ),
-                        contentPadding = PaddingValues(
-                            horizontal = 12.dp,
-                            vertical = 6.dp
-                        ),
-                        modifier = Modifier.height(36.dp)
-                    ) {
-                        Text(
-                            text = "+ Novo treino",
-                            color = Color(0xFF39754A),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-                OutlinedTextField(
-                    value = pesquisa,
-                    onValueChange = {
-                        pesquisa = it
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(54.dp),
-                    singleLine = true,
-                    placeholder = {
-                        Text(
-                            text = "Buscar por nome do aluno ou treino..."
-                        )
-                    },
-                    leadingIcon = {
-                        Text(
-                            text = "⌕",
-                            color = TextoSecundario,
-                            fontSize = 25.sp
-                        )
-                    },
-                    shape = RoundedCornerShape(13.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = Branco,
-                        unfocusedContainerColor = Branco,
-                        focusedBorderColor = AzulPrincipal,
-                        unfocusedBorderColor = AzulMuitoClaro,
-                        focusedTextColor = TextoPrincipal,
-                        unfocusedTextColor = TextoPrincipal
-                    )
-                )
-                Spacer(
-                    modifier = Modifier.height(14.dp)
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(9.dp)
-                ) {
-                    DashboardIndicador(
-                        modifier = Modifier.weight(1f),
-                        titulo = "Treinos ativos",
-                        valor = treinosAtivos.toString(),
-                        corFundo = Color(0xFFDCEBFF),
-                        corTexto = Color(0xFF416C93)
-                    )
-                    DashboardIndicador(
-                        modifier = Modifier.weight(1f),
-                        titulo = "A vencer (7 dias)",
-                        valor = treinosAVencer.toString(),
-                        corFundo = Color(0xFFFFEAB5),
-                        corTexto = Color(0xFFB17B00)
-                    )
-                    DashboardIndicador(
-                        modifier = Modifier.weight(1f),
-                        titulo = "Vencidos",
-                        valor = treinosVencidos.toString(),
-                        corFundo = Color(0xFFFFD9DC),
-                        corTexto = Color(0xFF9C4350)
-                    )
-                }
-                Spacer(
-                    modifier = Modifier.height(20.dp)
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Lista de Treinos",
-                        fontSize = 18.sp,
+                        text = "Treinos",
+                        fontSize = 24.sp,
                         fontWeight = FontWeight.Bold,
                         color = TextoPrincipal
                     )
                     Text(
-                        text = "Filtrar por situação",
-                        fontSize = 12.sp,
-                        color = TextoSecundario
+                        text = "Gerencie os planejamentos dos seus alunos.",
+                        color = TextoSecundario,
+                        fontSize = 13.sp
                     )
                 }
-                Spacer(
-                    modifier = Modifier.height(10.dp)
+                Button(
+                    onClick = onNovoTreino,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDDF4E3)),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.height(36.dp)
+                ) {
+                    Text(
+                        text = "+ Novo treino",
+                        color = Color(0xFF39754A),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = pesquisa,
+                onValueChange = { pesquisa = it },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(54.dp),
+                singleLine = true,
+                placeholder = { Text("Buscar por nome do aluno ou treino...") },
+                leadingIcon = {
+                    Text(text = "⌕", color = TextoSecundario, fontSize = 25.sp)
+                },
+                shape = RoundedCornerShape(13.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = Branco,
+                    unfocusedContainerColor = Branco,
+                    focusedBorderColor = AzulPrincipal,
+                    unfocusedBorderColor = AzulMuitoClaro,
+                    focusedTextColor = TextoPrincipal,
+                    unfocusedTextColor = TextoPrincipal
                 )
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Indicadores superiores (Ativos, A vencer, Vencidos)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(9.dp)
+            ) {
+                DashboardIndicador(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable {
+                            filtroSituacaoTreino = if (filtroSituacaoTreino == "Ativo") "Todos" else "Ativo"
+                        },
+                    titulo = "Treinos ativos",
+                    valor = treinosAtivos.toString(),
+                    corFundo = Color(0xFFDCEBFF),
+                    corTexto = Color(0xFF416C93)
+                )
+                DashboardIndicador(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable {
+                            filtroSituacaoTreino = if (filtroSituacaoTreino == "A vencer (7 dias)") "Todos" else "A vencer (7 dias)"
+                        },
+                    titulo = "A vencer (7 dias)",
+                    valor = treinosAVencer.toString(),
+                    corFundo = Color(0xFFFFEAB5),
+                    corTexto = Color(0xFFB17B00)
+                )
+                DashboardIndicador(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable {
+                            filtroSituacaoTreino = if (filtroSituacaoTreino == "Vencido") "Todos" else "Vencido"
+                        },
+                    titulo = "Vencidos",
+                    valor = treinosVencidos.toString(),
+                    corFundo = Color(0xFFFFD9DC),
+                    corTexto = Color(0xFF9C4350)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Barra de filtro por situação
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (exibindoFiltroEspecifico) {
+                        "Resultados filtrados (${treinosFiltrados.size})"
+                    } else {
+                        "Planejamento e Biblioteca"
+                    },
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextoPrincipal
+                )
+                Box {
+                    TextButton(
+                        onClick = { mostrarMenuFiltroSituacao = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = if (filtroSituacaoTreino == "Todos") {
+                                "Filtrar por situação ▾"
+                            } else {
+                                "Situação: $filtroSituacaoTreino ▾"
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AzulPrincipal
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = mostrarMenuFiltroSituacao,
+                        onDismissRequest = { mostrarMenuFiltroSituacao = false }
+                    ) {
+                        listOf("Todos", "Ativo", "A vencer (7 dias)", "Vencido", "Sem prazo").forEach { opcao ->
+                            DropdownMenuItem(
+                                text = { Text(opcao) },
+                                onClick = {
+                                    filtroSituacaoTreino = opcao
+                                    mostrarMenuFiltroSituacao = false
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+// Botão/Card grande para Biblioteca de Treinos com preview e contador
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onAbrirBiblioteca() },
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = Branco),
+                border = BorderStroke(1.5.dp, AzulPrincipal.copy(alpha = 0.25f)),
+                elevation = CardDefaults.cardElevation(defaultElevation = 3.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .background(AzulMuitoClaro, RoundedCornerShape(14.dp)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(text = "📚", fontSize = 22.sp)
+                            }
+                            Column {
+                                Text(
+                                    text = "Biblioteca de Treinos",
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextoPrincipal
+                                )
+                                Text(
+                                    text = "${programasBiblioteca.size} programa(s) predefinido(s) • ${treinos.size} ficha(s) atribuída(s)",
+                                    fontSize = 12.sp,
+                                    color = TextoSecundario
+                                )
+                            }
+                        }
+                        Text(
+                            text = "›",
+                            fontSize = 28.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = AzulPrincipal
+                        )
+                    }
+                    if (programasBiblioteca.isNotEmpty()) {
+                        HorizontalDivider(color = AzulMuitoClaro)
+                        Text(
+                            text = "Prévia dos programas salvos:",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextoSecundario
+                        )
+                        programasBiblioteca.take(3).forEach { prog ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(AzulMuitoClaro.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${prog.nome} (${prog.pasta})",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = TextoPrincipal,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "${prog.fichas.size} ficha(s)",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = AzulPrincipal
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "Toque aqui para criar programas completos (Treino A, B, C, D, E), duplicar e atribuir aos seus alunos.",
+                            fontSize = 12.sp,
+                            color = TextoSecundario
+                        )
+                    }
+                }
+            }
+// Exibe a lista filtrada apenas quando o professor usa a busca ou clica em um filtro/indicador
+            if (exibindoFiltroEspecifico) {
+                Spacer(modifier = Modifier.height(16.dp))
                 if (treinosFiltrados.isEmpty()) {
                     Text(
-                        text = if (pesquisa.isBlank()) {
-                            "Nenhum treino cadastrado ainda."
-                        } else {
-                            "Nenhum treino encontrado para essa pesquisa."
-                        },
+                        text = "Nenhum treino encontrado para o filtro selecionado.",
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 24.dp),
+                            .padding(vertical = 16.dp),
                         textAlign = TextAlign.Center,
                         color = TextoSecundario,
-                        fontSize = 14.sp
+                        fontSize = 13.sp
                     )
                 } else {
                     treinosFiltrados.forEach { item ->
-                        val nomeAluno = alunos
-                            .firstOrNull { aluno ->
-                                aluno.id == item.alunoId
-                            }
-                            ?.nome
-                            ?: "Aluno não encontrado"
+                        val nomeAluno = alunos.firstOrNull { it.id == item.alunoId }?.nome ?: "Aluno"
                         val dataFim = item.dataFim.trim()
-                        val dataFimConvertida = converterData(dataFim)
+                        val dataFimConv = converterData(dataFim)
                         val status = when {
                             dataFim.isBlank() -> "Sem prazo"
-                            dataFimConvertida == null -> "Data inválida"
-                            dataFimConvertida.before(hoje) -> "Vencido"
+                            dataFimConv == null -> "Data inválida"
+                            dataFimConv.before(hoje) -> "Vencido"
+                            !dataFimConv.after(limiteVencimento) -> "A vencer (7 dias)"
                             else -> "Ativo"
-                        }
-                        val corStatus = when (status) {
-                            "Vencido" -> Color(0xFFFFD9DC)
-                            "Ativo" -> Color(0xFFD8F3DF)
-                            else -> Color(0xFFE5EAF0)
-                        }
-                        val corTextoStatus = when (status) {
-                            "Vencido" -> Color(0xFF9C4350)
-                            "Ativo" -> Color(0xFF36844A)
-                            else -> TextoSecundario
                         }
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(bottom = 12.dp)
-                                .clickable {
-                                    onSelecionarTreino(item)
-                                },
-                            shape = RoundedCornerShape(16.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = Branco
-                            ),
-                            elevation = CardDefaults.cardElevation(
-                                defaultElevation = 2.dp
-                            )
+                                .padding(bottom = 10.dp)
+                                .clickable { onSelecionarTreino(item) },
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = Branco)
                         ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(40.dp)
-                                            .background(
-                                                Color(0xFFE9E7EC),
-                                                CircleShape
-                                            ),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "👤",
-                                            fontSize = 16.sp
-                                        )
-                                    }
-                                    Spacer(
-                                        modifier = Modifier.width(12.dp)
-                                    )
-                                    Column(
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Text(
-                                            text = "Aluno: $nomeAluno",
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 14.sp,
-                                            color = TextoPrincipal
-                                        )
-                                        Text(
-                                            text = "Treino: ${item.nome}",
-                                            fontSize = 13.sp,
-                                            color = TextoPrincipal
-                                        )
-                                        Text(
-                                            text = "Início: ${item.dataInicio}",
-                                            fontSize = 11.sp,
-                                            color = TextoSecundario
-                                        )
-                                        Text(
-                                            text = "Término: ${
-                                                if (dataFim.isBlank()) {
-                                                    "Não definido"
-                                                } else {
-                                                    dataFim
-                                                }
-                                            }",
-                                            fontSize = 11.sp,
-                                            color = TextoSecundario
-                                        )
-                                    }
-                                    Spacer(
-                                        modifier = Modifier.width(8.dp)
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .background(
-                                                color = corStatus,
-                                                shape = RoundedCornerShape(12.dp)
-                                            )
-                                            .padding(
-                                                horizontal = 10.dp,
-                                                vertical = 4.dp
-                                            )
-                                    ) {
-                                        Text(
-                                            text = status,
-                                            color = corTextoStatus,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                }
-                                if (item.descricao.isNotBlank()) {
-                                    Spacer(
-                                        modifier = Modifier.height(12.dp)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "$nomeAluno • ${item.nome}",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp,
+                                        color = TextoPrincipal
                                     )
                                     Text(
-                                        text = item.descricao,
-                                        fontSize = 12.sp,
+                                        text = "Término: ${dataFim.ifBlank { "Não definido" }} • $status",
+                                        fontSize = 11.sp,
                                         color = TextoSecundario
                                     )
                                 }
-                                if (item.observacoes.isNotBlank()) {
-                                    Spacer(
-                                        modifier = Modifier.height(6.dp)
-                                    )
-                                    Text(
-                                        text = "Observações: ${item.observacoes}",
-                                        fontSize = 12.sp,
-                                        color = TextoSecundario
-                                    )
-                                }
-                                Spacer(
-                                    modifier = Modifier.height(12.dp)
+                                Text(
+                                    text = "Abrir ›",
+                                    color = AzulPrincipal,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
                                 )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
-                                ) {
-                                    Text(
-                                        text = "Detalhes ›",
-                                        color = AzulPrincipal,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
                             }
                         }
                     }
                 }
-                Spacer(
-                    modifier = Modifier.height(12.dp)
-                )
             }
         }
         DashboardBottomBar(
@@ -8799,7 +8852,7 @@ fun TelaTreinos(
     }
 }
 
-// TELA FORMULÁRIO DE TREINO (LAYOUT COMPACTO ESTILO + CATÁLOGO COM VÍDEOS + PRÉVIA + REORDENAÇÃO)
+// TELA FORMULÁRIO DE TREINO (CALENDÁRIO, REPLICADOR, ARRASTAR 2S + AUTO-SCROLL, VALIDAÇÃO EM VERMELHO E REGRA 80%)
 @Composable
 fun TelaFormularioTreino(
     alunoId: Long,
@@ -8808,7 +8861,7 @@ fun TelaFormularioTreino(
     onVoltar: () -> Unit,
     onSalvo: () -> Unit
 ) {
-
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     var videoPreviewFicha by remember { mutableStateOf<Triple<String, String, String>?>(null) }
     var nome by remember { mutableStateOf("") }
     var descricao by remember { mutableStateOf("") }
@@ -8823,14 +8876,41 @@ fun TelaFormularioTreino(
     var indiceExercicioCatalogo by remember { mutableIntStateOf(-1) }
     var assinaturaInicial by remember { mutableStateOf("") }
 
+    // Estados do Replicador de Séries/Reps e Pop-up de Obrigatórios
+    var mostrarReplicadorSeriesReps by remember { mutableStateOf(false) }
+    var seriesModelo by remember { mutableStateOf("3") }
+    var repsModelo by remember { mutableStateOf("12") }
+    var camposObrigatoriosFaltando by remember { mutableStateOf<List<String>>(emptyList()) }
+    var mostrarPopupObrigatorios by remember { mutableStateOf(false) }
+
     val exercicios = remember {
         mutableStateListOf(ExercicioFormulario())
     }
     val exerciciosExpandidos = remember {
         mutableStateMapOf<Int, Boolean>()
     }
+    val scrollStateFormulario = rememberScrollState()
     var indiceArrastando by remember { mutableIntStateOf(-1) }
+    var arrastoLiberado by remember { mutableStateOf(false) }
     var deslocamentoArrastoY by remember { mutableFloatStateOf(0f) }
+
+    // Auto-scroll enquanto arrasta para cima ou para baixo
+    LaunchedEffect(indiceArrastando, arrastoLiberado) {
+        if (indiceArrastando >= 0 && arrastoLiberado) {
+            while (indiceArrastando >= 0 && arrastoLiberado) {
+                if (deslocamentoArrastoY > 90f) {
+                    scrollStateFormulario.scrollTo(
+                        (scrollStateFormulario.value + 28).coerceAtMost(scrollStateFormulario.maxValue)
+                    )
+                } else if (deslocamentoArrastoY < -90f) {
+                    scrollStateFormulario.scrollTo(
+                        (scrollStateFormulario.value - 28).coerceAtLeast(0)
+                    )
+                }
+                delay(30L)
+            }
+        }
+    }
 
     val scope = rememberCoroutineScope()
     val contextoEventos = LocalContext.current
@@ -8838,7 +8918,6 @@ fun TelaFormularioTreino(
         EventoAlunoStorage(contextoEventos)
     }
 
-    // null = o aluno ainda não respondeu a disponibilidade (não há meta para comparar)
     var diasDisponiveisAnamnese by remember(alunoId) { mutableStateOf<Int?>(null) }
 
     LaunchedEffect(alunoId) {
@@ -8900,12 +8979,16 @@ fun TelaFormularioTreino(
         }
     }
 
+    val treinosExistentesAluno by treinoRepository
+        .listarTreinosDoAluno(alunoId)
+        .collectAsState(initial = emptyList())
+
+    // Regra dos 80% dividindo dias disponíveis pela quantidade de fichas do programa
     val recomendacaoFrequencia =
-        remember(alunoId, treinoId, dataInicio, dataFim, diasDisponiveisAnamnese) {
+        remember(alunoId, treinoId, dataInicio, dataFim, diasDisponiveisAnamnese, treinosExistentesAluno) {
             val fmt =
                 SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).apply { isLenient = false }
             val inicioMs = runCatching { fmt.parse(dataInicio.trim())?.time }.getOrNull()
-            // Sem disponibilidade respondida na anamnese não existe meta: não exibe a recomendação
             val metaSemanal = diasDisponiveisAnamnese?.coerceIn(1, 7)
             val hojeMs = System.currentTimeMillis()
             if (inicioMs == null || metaSemanal == null || inicioMs > hojeMs) {
@@ -8915,16 +8998,14 @@ fun TelaFormularioTreino(
                     runCatching { fmt.parse(dataFim.trim())?.time }.getOrNull() ?: hojeMs
                 val limiteMs = minOf(hojeMs, fimMs)
                 val diasDecorridos =
-                    (((limiteMs - inicioMs) / (24L * 60L * 60L * 1000L)).toInt() + 1).coerceAtLeast(
-                        1
-                    )
-                // Meta proporcional ao período já decorrido (não exige a semana inteira no 1º dia)
-                val treinosEsperados = Math.round(diasDecorridos * metaSemanal / 7.0).toInt()
+                    (((limiteMs - inicioMs) / (24L * 60L * 60L * 1000L)).toInt() + 1).coerceAtLeast(1)
+
+                val qtdFichasAluno = treinosExistentesAluno.size.coerceAtLeast(1)
+                val ciclosPorSemana = metaSemanal.toDouble() / qtdFichasAluno.toDouble()
+                val treinosEsperados = Math.round((diasDecorridos / 7.0) * ciclosPorSemana * qtdFichasAluno).toInt()
                 if (treinosEsperados < 1) {
                     null
                 } else {
-                    // Conta dias distintos com treino CONCLUÍDO pelo aluno. O evento "Treino: ..."
-                    // criado quando o professor prescreve a ficha não é treino realizado.
                     val diasTreinados = eventoStorage.listarPorAluno(alunoId)
                         .filter { ev ->
                             ev.tipo.equals("Treino", ignoreCase = true) &&
@@ -8940,7 +9021,7 @@ fun TelaFormularioTreino(
                         .size
                     val percentual =
                         ((diasTreinados * 100.0) / treinosEsperados).toInt().coerceIn(0, 100)
-                    Triple(percentual, diasTreinados, treinosEsperados)
+                    listOf(percentual, diasTreinados, treinosEsperados, qtdFichasAluno)
                 }
             }
         }
@@ -8978,22 +9059,19 @@ fun TelaFormularioTreino(
                             }
                         }
                     }
-
                     val pastaVideos =
                         java.io.File(contextoEventos.filesDir, "videos_exercicios")
                     if (!pastaVideos.exists()) {
                         pastaVideos.mkdirs()
                     }
-                    val nomeSeguro = nomeOriginal.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                    val nomeSeguro = nomeOriginal.replace(Regex("[^a-zA-Z0-9.-]"), "")
                     val destino =
                         java.io.File(pastaVideos, "${System.currentTimeMillis()}_$nomeSeguro")
-
                     contextoEventos.contentResolver.openInputStream(uri)?.use { entrada ->
                         destino.outputStream().use { saida ->
                             entrada.copyTo(saida)
                         }
                     }
-
                     withContext(Dispatchers.Main) {
                         exercicios[idx] = exercicios[idx].copy(
                             videoTipo = "LOCAL",
@@ -9011,14 +9089,13 @@ fun TelaFormularioTreino(
             }
         }
     }
-
     LaunchedEffect(treinoId) {
         if (treinoId != null) {
             withContext(Dispatchers.IO) {
                 try {
                     val db = FitCareDatabase.getDatabase(contextoEventos)
                     FirestoreSyncService(db.usuarioDao(), db).sincronizarTreinos()
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                 }
             }
             val treino = treinoRepository.buscarTreinoPorId(treinoId)
@@ -9062,7 +9139,9 @@ fun TelaFormularioTreino(
             exerciciosExpandidos.put(0, true)
         }
     }
-
+    val temPendenciaObrigatoria = nome.isBlank() ||
+            dataInicio.isBlank() ||
+            exercicios.any { it.nome.isBlank() || it.series.isBlank() || it.repeticoes.isBlank() }
     if (mostrarDialogoExcluir && treinoId != null) {
         AlertDialog(
             onDismissRequest = {
@@ -9070,9 +9149,7 @@ fun TelaFormularioTreino(
                     mostrarDialogoExcluir = false
                 }
             },
-            title = {
-                Text("Excluir treino")
-            },
+            title = { Text("Excluir treino") },
             text = {
                 Text(
                     "Tem certeza que deseja excluir este treino? " +
@@ -9085,11 +9162,18 @@ fun TelaFormularioTreino(
                         scope.launch {
                             try {
                                 salvando = true
-                                val treino = treinoRepository
-                                    .buscarTreinoPorId(treinoId)
+                                val treino = treinoRepository.buscarTreinoPorId(treinoId)
                                 if (treino != null) {
                                     treinoRepository.excluirTreino(treino)
+                                    withContext(Dispatchers.IO) {
+                                        try {
+                                            val db = FitCareDatabase.getDatabase(contextoEventos)
+                                            FirestoreSyncService(db.usuarioDao(), db).excluirTreinoRemoto(treino)
+                                        } catch (_: Exception) {
+                                        }
+                                    }
                                 }
+
                                 kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
                                     try {
                                         val db = FitCareDatabase.getDatabase(contextoEventos)
@@ -9097,7 +9181,7 @@ fun TelaFormularioTreino(
                                             db.usuarioDao(),
                                             db
                                         ).sincronizarTreinos()
-                                    } catch (e: Exception) {
+                                    } catch (_: Exception) {
                                     }
                                 }
                                 mostrarDialogoExcluir = false
@@ -9114,17 +9198,12 @@ fun TelaFormularioTreino(
                     },
                     enabled = !salvando
                 ) {
-                    Text(
-                        text = "Excluir",
-                        color = Color(0xFFC62828)
-                    )
+                    Text(text = "Excluir", color = Color(0xFFC62828))
                 }
             },
             dismissButton = {
                 TextButton(
-                    onClick = {
-                        mostrarDialogoExcluir = false
-                    },
+                    onClick = { mostrarDialogoExcluir = false },
                     enabled = !salvando
                 ) {
                     Text("Cancelar")
@@ -9132,7 +9211,6 @@ fun TelaFormularioTreino(
             }
         )
     }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -9144,10 +9222,7 @@ fun TelaFormularioTreino(
                 .fillMaxWidth()
                 .background(
                     brush = Brush.verticalGradient(
-                        colors = listOf(
-                            CabecalhoTopoClaro,
-                            CabecalhoBaseClaro
-                        )
+                        colors = listOf(CabecalhoTopoClaro, CabecalhoBaseClaro)
                     )
                 )
                 .statusBarsPadding()
@@ -9158,9 +9233,7 @@ fun TelaFormularioTreino(
                     .align(Alignment.CenterStart)
                     .padding(start = 12.dp)
             ) {
-                BotaoVoltarPadrao(
-                    onVoltar = onVoltar
-                )
+                BotaoVoltarPadrao(onVoltar = onVoltar)
             }
             LogoFitCarePadrao(
                 modifier = Modifier.align(Alignment.Center),
@@ -9169,9 +9242,7 @@ fun TelaFormularioTreino(
             )
             if (treinoId != null) {
                 IconButton(
-                    onClick = {
-                        mostrarDialogoExcluir = true
-                    },
+                    onClick = { mostrarDialogoExcluir = true },
                     enabled = !salvando,
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
@@ -9189,16 +9260,12 @@ fun TelaFormularioTreino(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollStateFormulario)
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = if (treinoId == null) {
-                    "Novo treino"
-                } else {
-                    "Editar treino"
-                },
+                text = if (treinoId == null) "Novo treino" else "Editar treino",
                 fontSize = 24.sp,
                 fontWeight = FontWeight.Bold,
                 color = TextoPrincipal
@@ -9212,8 +9279,11 @@ fun TelaFormularioTreino(
                 fontSize = 14.sp,
                 color = TextoSecundario
             )
-            if (recomendacaoFrequencia != null && recomendacaoFrequencia.first < LIMITE_ADESAO_TREINO_PERCENTUAL) {
-                val (pct, realizados, esperados) = recomendacaoFrequencia
+            if (recomendacaoFrequencia != null && recomendacaoFrequencia[0] < LIMITE_ADESAO_TREINO_PERCENTUAL) {
+                val pct = recomendacaoFrequencia[0]
+                val realizados = recomendacaoFrequencia[1]
+                val esperados = recomendacaoFrequencia[2]
+                val qtdFichasAluno = recomendacaoFrequencia[3]
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
@@ -9228,40 +9298,33 @@ fun TelaFormularioTreino(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "O aluno realizou $realizados de $esperados treinos esperados no ciclo (mínimo recomendado conforme anamnese: ${diasDisponiveisAnamnese}x/semana e ${LIMITE_ADESAO_TREINO_PERCENTUAL}% de adesão). Recomenda-se manter a ficha base antes de alterar o treino completo, mas você pode prosseguir se necessário.",
+                            text = "O aluno realizou $realizados de $esperados treinos esperados no ciclo (disponibilidade: ${diasDisponiveisAnamnese}x/semana dividida em $qtdFichasAluno ficha(s) • mínimo recomendado de ${LIMITE_ADESAO_TREINO_PERCENTUAL}%). Recomenda-se manter a ficha base antes de alterar o treino completo, mas você pode prosseguir se necessário.",
                             fontSize = 12.sp,
                             color = Color(0xFF5D4037)
                         )
                     }
                 }
             }
-
             OutlinedTextField(
                 value = nome,
                 onValueChange = {
                     nome = it
                     mensagemErro = null
                 },
-                label = {
-                    Text("Nome do treino *")
-                },
-                placeholder = {
-                    Text("Ex.: Treino A - Superiores")
-                },
+                label = { Text("Nome do treino *") },
+                placeholder = { Text("Ex.: Treino A - Superiores") },
+                isError = nome.isBlank() && camposObrigatoriosFaltando.isNotEmpty(),
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true
             )
             OutlinedTextField(
                 value = descricao,
-                onValueChange = {
-                    descricao = it
-                },
-                label = {
-                    Text("Descrição")
-                },
+                onValueChange = { descricao = it },
+                label = { Text("Descrição") },
                 modifier = Modifier.fillMaxWidth(),
                 minLines = 2
             )
+// Calendário gráfico nos campos Início * e Término
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -9272,17 +9335,34 @@ fun TelaFormularioTreino(
                         dataInicio = it
                         mensagemErro = null
                     },
-                    label = {
-                        Text("Início *")
+                    readOnly = true,
+                    label = { Text("Início *") },
+                    placeholder = { Text("dd/MM/aaaa") },
+                    isError = dataInicio.isBlank() && camposObrigatoriosFaltando.isNotEmpty(),
+                    trailingIcon = {
+                        IconButton(
+                            onClick = {
+                                abrirCalendarioData(contextoEventos, dataInicio) {
+                                    dataInicio = it
+                                    mensagemErro = null
+                                }
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DateRange,
+                                contentDescription = "Selecionar data de início"
+                            )
+                        }
                     },
-                    placeholder = {
-                        Text("dd/MM/aaaa")
-                    },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Ascii
-                    )
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable {
+                            abrirCalendarioData(contextoEventos, dataInicio) {
+                                dataInicio = it
+                                mensagemErro = null
+                            }
+                        },
+                    singleLine = true
                 )
                 OutlinedTextField(
                     value = dataFim,
@@ -9290,27 +9370,39 @@ fun TelaFormularioTreino(
                         dataFim = it
                         mensagemErro = null
                     },
-                    label = {
-                        Text("Término")
+                    readOnly = true,
+                    label = { Text("Término") },
+                    placeholder = { Text("dd/MM/aaaa") },
+                    trailingIcon = {
+                        IconButton(
+                            onClick = {
+                                abrirCalendarioData(contextoEventos, dataFim) {
+                                    dataFim = it
+                                    mensagemErro = null
+                                }
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DateRange,
+                                contentDescription = "Selecionar data de término"
+                            )
+                        }
                     },
-                    placeholder = {
-                        Text("dd/MM/aaaa")
-                    },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Ascii
-                    )
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable {
+                            abrirCalendarioData(contextoEventos, dataFim) {
+                                dataFim = it
+                                mensagemErro = null
+                            }
+                        },
+                    singleLine = true
                 )
             }
             OutlinedTextField(
                 value = observacoes,
-                onValueChange = {
-                    observacoes = it
-                },
-                label = {
-                    Text("Observações do treino")
-                },
+                onValueChange = { observacoes = it },
+                label = { Text("Observações do treino") },
                 modifier = Modifier.fillMaxWidth(),
                 minLines = 2
             )
@@ -9321,40 +9413,65 @@ fun TelaFormularioTreino(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Atividades na ficha (${exercicios.size})",
-                    fontSize = 17.sp,
+                    text = "Atividades (${exercicios.size})",
+                    fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                     color = TextoPrincipal
                 )
-                val algumFechado = exercicios.indices.any { exerciciosExpandidos[it] != true }
-                TextButton(
-                    onClick = {
-                        exercicios.indices.forEach { exerciciosExpandidos[it] = algumFechado }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    OutlinedButton(
+                        onClick = { mostrarReplicadorSeriesReps = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text(
+                            text = "Replicar Séries/Reps",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = AzulPrincipal
+                        )
                     }
-                ) {
-                    Text(
-                        text = if (algumFechado) "Detalhar todos" else "Recolher todos",
-                        color = AzulPrincipal,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 12.sp
-                    )
+                    val algumFechado = exercicios.indices.any { exerciciosExpandidos[it] != true }
+                    TextButton(
+                        onClick = {
+                            exercicios.indices.forEach { exerciciosExpandidos[it] = algumFechado }
+                        },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = if (algumFechado) "Detalhar" else "Recolher",
+                            color = AzulPrincipal,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 11.sp
+                        )
+                    }
                 }
             }
+            Text(
+                text = "Segure o ícone ≡ por 2 segundos para reordenar os exercícios.",
+                fontSize = 11.sp,
+                color = TextoSecundario
+            )
             exercicios.forEachIndexed { index, exercicio ->
                 val expandido = exerciciosExpandidos[index] ?: (exercicio.nome.isBlank())
                 val tipoPreview = exercicio.videoTipo.ifBlank {
                     if (exercicio.videoUrl.startsWith("/")) "LOCAL" else "LINK"
                 }
-                val estaArrastando = indiceArrastando == index
-
+                val estaArrastando = indiceArrastando == index && arrastoLiberado
+                val temErroExercicio = exercicio.nome.isBlank() ||
+                        exercicio.series.isBlank() ||
+                        exercicio.repeticoes.isBlank()
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .zIndex(if (estaArrastando) 1f else 0f)
+                        .zIndex(if (estaArrastando) 2f else 0f)
                         .graphicsLayer {
                             translationY = if (estaArrastando) deslocamentoArrastoY else 0f
-                            shadowElevation = if (estaArrastando) 12f else 0f
+                            shadowElevation = if (estaArrastando) 14f else 0f
                         },
+                    border = if (temErroExercicio && camposObrigatoriosFaltando.isNotEmpty()) {
+                        BorderStroke(1.5.dp, Vermelho)
+                    } else null,
                     shape = RoundedCornerShape(14.dp),
                     colors = CardDefaults.cardColors(
                         containerColor = if (estaArrastando) AzulMuitoClaro else Branco
@@ -9367,58 +9484,72 @@ fun TelaFormularioTreino(
                         modifier = Modifier.padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        // Linha superior: Alça de arrasto (≡) + Miniatura quadrada + Nome + Botão Detalhes + Lixeira
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            // Alça de arrasto: exige segurar por 2 segundos e tem menor sensibilidade (220f)
                             Box(
                                 modifier = Modifier
-                                    .size(width = 28.dp, height = 44.dp)
+                                    .size(width = 36.dp, height = 46.dp)
                                     .pointerInput(exercicios.size) {
-                                        val alturaLimiteTroca = 150f
-                                        detectDragGestures(
+                                        val alturaLimiteTroca = 220f
+                                        var liberadoPorTempo = false
+                                        var timerHold: kotlinx.coroutines.Job? = null
+                                        detectDragGesturesAfterLongPress(
                                             onDragStart = {
                                                 indiceArrastando = index
+                                                arrastoLiberado = false
+                                                liberadoPorTempo = false
                                                 deslocamentoArrastoY = 0f
+                                                timerHold?.cancel()
+                                                timerHold = scope.launch {
+                                                    delay(500L)// ~500ms do longPress + 500ms = 1 segundo total
+                                                    if (indiceArrastando == index) {
+                                                        liberadoPorTempo = true
+                                                        arrastoLiberado = true
+                                                        haptic.performHapticFeedback(
+                                                            androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress
+                                                        )
+                                                    }
+                                                }
                                             },
                                             onDragEnd = {
+                                                timerHold?.cancel()
                                                 indiceArrastando = -1
+                                                arrastoLiberado = false
+                                                liberadoPorTempo = false
                                                 deslocamentoArrastoY = 0f
                                             },
                                             onDragCancel = {
+                                                timerHold?.cancel()
                                                 indiceArrastando = -1
+                                                arrastoLiberado = false
+                                                liberadoPorTempo = false
                                                 deslocamentoArrastoY = 0f
                                             },
                                             onDrag = { change, dragAmount ->
                                                 change.consume()
+                                                if (!liberadoPorTempo) return@detectDragGesturesAfterLongPress
                                                 deslocamentoArrastoY += dragAmount.y
                                                 val atual = indiceArrastando
                                                 if (atual in exercicios.indices) {
                                                     if (deslocamentoArrastoY > alturaLimiteTroca && atual < exercicios.lastIndex) {
                                                         val item = exercicios.removeAt(atual)
                                                         exercicios.add(atual + 1, item)
-                                                        val expAtual =
-                                                            exerciciosExpandidos[atual] ?: false
-                                                        val expProx =
-                                                            exerciciosExpandidos[atual + 1]
-                                                                ?: false
-                                                        exerciciosExpandidos[atual + 1] =
-                                                            expAtual
+                                                        val expAtual = exerciciosExpandidos[atual] ?: false
+                                                        val expProx = exerciciosExpandidos[atual + 1] ?: false
+                                                        exerciciosExpandidos[atual + 1] = expAtual
                                                         exerciciosExpandidos[atual] = expProx
                                                         indiceArrastando = atual + 1
                                                         deslocamentoArrastoY -= alturaLimiteTroca
                                                     } else if (deslocamentoArrastoY < -alturaLimiteTroca && atual > 0) {
                                                         val item = exercicios.removeAt(atual)
                                                         exercicios.add(atual - 1, item)
-                                                        val expAtual =
-                                                            exerciciosExpandidos[atual] ?: false
-                                                        val expAnt =
-                                                            exerciciosExpandidos[atual - 1]
-                                                                ?: false
-                                                        exerciciosExpandidos[atual - 1] =
-                                                            expAtual
+                                                        val expAtual = exerciciosExpandidos[atual] ?: false
+                                                        val expAnt = exerciciosExpandidos[atual - 1] ?: false
+                                                        exerciciosExpandidos[atual - 1] = expAtual
                                                         exerciciosExpandidos[atual] = expAnt
                                                         indiceArrastando = atual - 1
                                                         deslocamentoArrastoY += alturaLimiteTroca
@@ -9436,7 +9567,6 @@ fun TelaFormularioTreino(
                                     color = if (estaArrastando) AzulPrincipal else TextoSecundario
                                 )
                             }
-
                             if (exercicio.videoUrl.isNotBlank()) {
                                 CardPreviewVideoExercicio(
                                     tituloExercicio = exercicio.nome.ifBlank { "Vídeo do exercício" },
@@ -9468,17 +9598,16 @@ fun TelaFormularioTreino(
                                     )
                                 }
                             }
-
                             Column(
                                 modifier = Modifier
                                     .weight(1f)
                                     .clickable { indiceExercicioCatalogo = index }
                             ) {
                                 Text(
-                                    text = exercicio.nome.ifBlank { "Toque para escolher exercício ✎" },
+                                    text = exercicio.nome.ifBlank { "Toque para escolher exercício ✎ *" },
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 14.sp,
-                                    color = TextoPrincipal,
+                                    color = if (exercicio.nome.isBlank() && camposObrigatoriosFaltando.isNotEmpty()) Vermelho else TextoPrincipal,
                                     maxLines = 2
                                 )
                                 Text(
@@ -9489,7 +9618,6 @@ fun TelaFormularioTreino(
                                     ) else TextoSecundario
                                 )
                             }
-
                             Button(
                                 onClick = { exerciciosExpandidos[index] = !expandido },
                                 shape = RoundedCornerShape(8.dp),
@@ -9509,7 +9637,6 @@ fun TelaFormularioTreino(
                                     fontWeight = FontWeight.Bold
                                 )
                             }
-
                             if (exercicios.size > 1) {
                                 IconButton(
                                     onClick = { exercicios.removeAt(index) },
@@ -9524,8 +9651,6 @@ fun TelaFormularioTreino(
                                 }
                             }
                         }
-
-                        // Grade rápida horizontal (Séries | Repetições | Carga | Descanso) sempre visível
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -9535,7 +9660,8 @@ fun TelaFormularioTreino(
                                 onValueChange = {
                                     exercicios[index] = exercicio.copy(series = it)
                                 },
-                                label = { Text("Séries", fontSize = 10.sp) },
+                                label = { Text("Séries *", fontSize = 10.sp) },
+                                isError = exercicio.series.isBlank() && camposObrigatoriosFaltando.isNotEmpty(),
                                 singleLine = true,
                                 modifier = Modifier.weight(0.85f)
                             )
@@ -9544,7 +9670,8 @@ fun TelaFormularioTreino(
                                 onValueChange = {
                                     exercicios[index] = exercicio.copy(repeticoes = it)
                                 },
-                                label = { Text("Reps", fontSize = 10.sp) },
+                                label = { Text("Reps *", fontSize = 10.sp) },
+                                isError = exercicio.repeticoes.isBlank() && camposObrigatoriosFaltando.isNotEmpty(),
                                 singleLine = true,
                                 modifier = Modifier.weight(1f)
                             )
@@ -9568,8 +9695,6 @@ fun TelaFormularioTreino(
                                 modifier = Modifier.weight(1.15f)
                             )
                         }
-
-                        // Painel expandido (Catálogo, Nome, Observações/Complemento e Vídeo)
                         if (expandido) {
                             HorizontalDivider(color = AzulMuitoClaro)
                             OutlinedTextField(
@@ -9577,7 +9702,8 @@ fun TelaFormularioTreino(
                                 onValueChange = {
                                     exercicios[index] = exercicio.copy(nome = it)
                                 },
-                                label = { Text("Nome do exercício ") },
+                                label = { Text("Nome do exercício *") },
+                                isError = exercicio.nome.isBlank() && camposObrigatoriosFaltando.isNotEmpty(),
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -9613,7 +9739,6 @@ fun TelaFormularioTreino(
                                 ) {
                                     Text("Importar vídeo", fontSize = 11.sp)
                                 }
-
                             }
                             if (exercicio.videoTipo == "LINK") {
                                 OutlinedTextField(
@@ -9663,7 +9788,7 @@ fun TelaFormularioTreino(
             OutlinedButton(
                 onClick = {
                     val novoIdx = exercicios.size
-                    exercicios.add(ExercicioFormulario())
+                    exercicios.add(ExercicioFormulario(series = seriesModelo, repeticoes = repsModelo))
                     exerciciosExpandidos[novoIdx] = true
                 },
                 modifier = Modifier.fillMaxWidth()
@@ -9687,12 +9812,17 @@ fun TelaFormularioTreino(
             }
             Button(
                 onClick = {
-                    if (nome.isBlank()) {
-                        mensagemErro = "Informe o nome do treino."
-                        return@Button
+                    val faltando = mutableListOf<String>()
+                    if (nome.isBlank()) faltando.add("• Nome do treino")
+                    if (dataInicio.isBlank()) faltando.add("• Data de início")
+                    exercicios.forEachIndexed { idx, ex ->
+                        if (ex.nome.isBlank()) faltando.add("• Nome do exercício ${idx + 1}")
+                        if (ex.series.isBlank()) faltando.add("• Séries do exercício ${idx + 1}")
+                        if (ex.repeticoes.isBlank()) faltando.add("• Repetições do exercício ${idx + 1}")
                     }
-                    if (dataInicio.isBlank()) {
-                        mensagemErro = "Informe a data de início."
+                    if (faltando.isNotEmpty()) {
+                        camposObrigatoriosFaltando = faltando
+                        mostrarPopupObrigatorios = true
                         return@Button
                     }
                     val formatoData =
@@ -9704,62 +9834,40 @@ fun TelaFormularioTreino(
                         }
                     val inicioValido = try {
                         val data = formatoData.parse(dataInicio)
-                        data != null &&
-                                formatoData.format(data) == dataInicio
-                    } catch (e: Exception) {
+                        data != null && formatoData.format(data) == dataInicio
+                    } catch (_: Exception) {
                         false
                     }
                     if (!inicioValido) {
-                        mensagemErro =
-                            "A data de início deve ser válida no formato dd/MM/aaaa."
+                        mensagemErro = "A data de início deve ser válida no formato dd/MM/aaaa."
                         return@Button
                     }
                     if (dataFim.isNotBlank()) {
                         val fimValido = try {
                             val data = formatoData.parse(dataFim)
-                            data != null &&
-                                    formatoData.format(data) == dataFim
-                        } catch (e: Exception) {
+                            data != null && formatoData.format(data) == dataFim
+                        } catch (_: Exception) {
                             false
                         }
                         if (!fimValido) {
-                            mensagemErro =
-                                "A data de término deve ser válida no formato dd/MM/aaaa."
+                            mensagemErro = "A data de término deve ser válida no formato dd/MM/aaaa."
                             return@Button
                         }
                         val inicio = formatoData.parse(dataInicio)
                         val fim = formatoData.parse(dataFim)
-                        if (
-                            inicio != null &&
-                            fim != null &&
-                            fim.before(inicio)
-                        ) {
-                            mensagemErro =
-                                "A data de término não pode ser anterior à data de início."
+                        if (inicio != null && fim != null && fim.before(inicio)) {
+                            mensagemErro = "A data de término não pode ser anterior à data de início."
                             return@Button
                         }
-                    }
-                    val exerciciosInvalidos = exercicios.any { exercicio ->
-                        exercicio.nome.isBlank() ||
-                                exercicio.series.isBlank() ||
-                                exercicio.repeticoes.isBlank()
-                    }
-                    if (exerciciosInvalidos) {
-                        mensagemErro =
-                            "Preencha o nome, as séries válidas e as repetições de todos os exercícios."
-                        return@Button
                     }
                     val linkInvalido = exercicios.any { exercicio ->
                         exercicio.videoTipo == "LINK" &&
                                 exercicio.videoUrl.isNotBlank() &&
-                                !exercicio.videoUrl.trim()
-                                    .startsWith("http://", ignoreCase = true) &&
-                                !exercicio.videoUrl.trim()
-                                    .startsWith("https://", ignoreCase = true)
+                                !exercicio.videoUrl.trim().startsWith("http://", ignoreCase = true) &&
+                                !exercicio.videoUrl.trim().startsWith("https://", ignoreCase = true)
                     }
                     if (linkInvalido) {
-                        mensagemErro =
-                            "O link do vídeo deve iniciar com http:// ou https://."
+                        mensagemErro = "O link do vídeo deve iniciar com http:// ou https://."
                         return@Button
                     }
                     val assinaturaAtual =
@@ -9800,13 +9908,18 @@ fun TelaFormularioTreino(
                                     treinoId
                                 }
                             if (treinoId != null) {
-                                treinoRepository.excluirExerciciosDoTreino(
-                                    treinoId
-                                )
+                                treinoRepository.excluirExerciciosDoTreino(treinoId)
                             }
                             exercicios.forEachIndexed { index, exercicio ->
                                 val tipoVid =
                                     if (exercicio.videoUrl.isBlank()) "" else exercicio.videoTipo.trim()
+                                val obsComDescanso = buildString {
+                                    if (exercicio.descanso.isNotBlank()) append("Descanso: ${exercicio.descanso.trim()}")
+                                    if (exercicio.observacoes.isNotBlank()) {
+                                        if (isNotEmpty()) append(" • ")
+                                        append(exercicio.observacoes.trim())
+                                    }
+                                }
                                 treinoRepository.inserirExercicio(
                                     ExercicioEntity(
                                         treinoId = idTreinoSalvo,
@@ -9814,7 +9927,7 @@ fun TelaFormularioTreino(
                                         series = exercicio.series.trim(),
                                         repeticoes = exercicio.repeticoes.trim(),
                                         carga = exercicio.carga.trim(),
-                                        observacoes = exercicio.observacoes.trim(),
+                                        observacoes = obsComDescanso,
                                         ordem = index,
                                         videoTipo = tipoVid,
                                         videoUrl = exercicio.videoUrl.trim(),
@@ -9823,10 +9936,7 @@ fun TelaFormularioTreino(
                                 )
                             }
                             val hojeCargaStr =
-                                SimpleDateFormat(
-                                    "dd/MM/yyyy",
-                                    Locale("pt", "BR")
-                                ).format(Date())
+                                SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).format(Date())
                             val alunoFbIdCarga = withContext(Dispatchers.IO) {
                                 runCatching {
                                     FitCareDatabase.getDatabase(contextoEventos)
@@ -9869,7 +9979,7 @@ fun TelaFormularioTreino(
                                         db.usuarioDao(),
                                         db
                                     ).sincronizarTreinos()
-                                } catch (e: Exception) {
+                                } catch (_: Exception) {
                                 }
                             }
                             onSalvo()
@@ -9885,7 +9995,7 @@ fun TelaFormularioTreino(
                 enabled = !salvando,
                 modifier = Modifier.weight(1f),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = AzulPrincipal
+                    containerColor = if (temPendenciaObrigatoria) Vermelho else AzulPrincipal
                 )
             ) {
                 Text(
@@ -9895,14 +10005,103 @@ fun TelaFormularioTreino(
                         "Salvar treino"
                     } else {
                         "Salvar alterações"
-                    }
+                    },
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
                 )
             }
         }
     }
+// Pop-up listando campos obrigatórios não preenchidos
+    if (mostrarPopupObrigatorios) {
+        AlertDialog(
+            onDismissRequest = { mostrarPopupObrigatorios = false },
+            title = {
+                Text(
+                    text = "Campos obrigatórios pendentes",
+                    color = Vermelho,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Preencha os campos destacados em vermelho antes de salvar:",
+                        fontSize = 13.sp
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    camposObrigatoriosFaltando.forEach { linha ->
+                        Text(text = linha, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { mostrarPopupObrigatorios = false }) {
+                    Text("ENTENDI")
+                }
+            }
+        )
+    }
+// Diálogo Replicar Séries e Repetições
+    if (mostrarReplicadorSeriesReps) {
+        AlertDialog(
+            onDismissRequest = { mostrarReplicadorSeriesReps = false },
+            title = { Text("Replicar Séries e Repetições") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Defina o modelo abaixo para aplicar a todos os ${exercicios.size} exercícios (você poderá editar cada exercício depois):",
+                        fontSize = 12.sp
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = seriesModelo,
+                            onValueChange = { seriesModelo = it },
+                            label = { Text("Séries") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = repsModelo,
+                            onValueChange = { repsModelo = it },
+                            label = { Text("Repetições") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        for (i in exercicios.indices) {
+                            exercicios[i] = exercicios[i].copy(
+                                series = seriesModelo.trim().ifBlank { exercicios[i].series },
+                                repeticoes = repsModelo.trim().ifBlank { exercicios[i].repeticoes }
+                            )
+                        }
+                        mostrarReplicadorSeriesReps = false
+                        Toast.makeText(
+                            contextoEventos,
+                            "Séries e repetições replicadas para todos os exercícios!",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                ) {
+                    Text("APLICAR A TODOS")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { mostrarReplicadorSeriesReps = false }) {
+                    Text("CANCELAR")
+                }
+            }
+        )
+    }
     if (indiceExercicioCatalogo in exercicios.indices) {
         DialogoCatalogoExercicios(
             context = contextoEventos,
+            permitirMultiSelecao = true,
             onDismiss = { indiceExercicioCatalogo = -1 },
             onSelecionarItem = { itemEscolhido ->
                 val idx = indiceExercicioCatalogo
@@ -9929,6 +10128,44 @@ fun TelaFormularioTreino(
                             "Esse exercício ainda não tem vídeo demonstrativo.",
                             Toast.LENGTH_LONG
                         ).show()
+                    }
+                }
+                indiceExercicioCatalogo = -1
+            },
+            onSelecionarVarios = { itensEscolhidos ->
+                val idxInicial = indiceExercicioCatalogo
+                itensEscolhidos.forEachIndexed { pos, itemEscolhido ->
+                    val temVideo = itemEscolhido.videoUrl.isNotBlank()
+                    val tipoSelecionado = when {
+                        itemEscolhido.videoUrl.startsWith("/") -> "LOCAL"
+                        temVideo -> "LINK"
+                        else -> ""
+                    }
+                    val cargaAnterior = HistoricoCargasAlunoStorage
+                        .obterUltimaCargaSalva(contextoEventos, alunoId, itemEscolhido.nome)
+                        .orEmpty()
+                    if (pos == 0 && idxInicial in exercicios.indices) {
+                        exercicios[idxInicial] = exercicios[idxInicial].copy(
+                            nome = itemEscolhido.nome,
+                            carga = exercicios[idxInicial].carga.ifBlank { cargaAnterior },
+                            videoTipo = tipoSelecionado,
+                            videoUrl = itemEscolhido.videoUrl,
+                            videoNome = if (temVideo) "Vídeo demonstrativo" else ""
+                        )
+                    } else {
+                        val novoIdx = exercicios.size
+                        exercicios.add(
+                            ExercicioFormulario(
+                                nome = itemEscolhido.nome,
+                                series = seriesModelo,
+                                repeticoes = repsModelo,
+                                carga = cargaAnterior,
+                                videoTipo = tipoSelecionado,
+                                videoUrl = itemEscolhido.videoUrl,
+                                videoNome = if (temVideo) "Vídeo demonstrativo" else ""
+                            )
+                        )
+                        exerciciosExpandidos[novoIdx] = false
                     }
                 }
                 indiceExercicioCatalogo = -1
