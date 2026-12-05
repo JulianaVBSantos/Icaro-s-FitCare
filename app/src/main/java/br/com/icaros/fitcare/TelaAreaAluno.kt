@@ -703,107 +703,115 @@ fun TelaAreaAluno(
                 )
             }
         }
-        val primeiroNomeAluno = SessaoUsuario.usuarioAtual
-            ?.nome
-            ?.trim()
-            ?.takeIf { it.isNotBlank() && !it.contains("@") }
-            ?.substringBefore(" ")
-            .orEmpty()
-        val (nomeProfessor, fotoProfBase64) = infoProfessor
-        if (nomeProfessor.isNotBlank() || !fotoProfBase64.isNullOrBlank()) {
-            val bitmapProf = remember(fotoProfBase64) {
-                fotoProfBase64?.takeIf { it.isNotBlank() }?.let { b64 ->
-                    runCatching {
-                        val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
-                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                    }.getOrNull()
+
+        val mostrandoDashboardAluno = anamneseSelecionadaId == null &&
+                !bloqueadoPorAnamneseObrigatoria &&
+                abaAtualAluno == "DASHBOARD"
+
+        if (mostrandoDashboardAluno) {
+            val primeiroNomeAluno = SessaoUsuario.usuarioAtual
+                ?.nome
+                ?.trim()
+                ?.takeIf { it.isNotBlank() && !it.contains("@") }
+                ?.substringBefore(" ")
+                .orEmpty()
+            val (nomeProfessor, fotoProfBase64) = infoProfessor
+            if (nomeProfessor.isNotBlank() || !fotoProfBase64.isNullOrBlank()) {
+                val bitmapProf = remember(fotoProfBase64) {
+                    fotoProfBase64?.takeIf { it.isNotBlank() }?.let { b64 ->
+                        runCatching {
+                            val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                        }.getOrNull()
+                    }
                 }
-            }
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 22.dp, vertical = 10.dp),
-                shape = RoundedCornerShape(16.dp),
-                color = corCartao,
-                shadowElevation = 2.dp
-            ) {
-                Row(
+                Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        .padding(horizontal = 22.dp, vertical = 10.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    color = corCartao,
+                    shadowElevation = 2.dp
                 ) {
-                    Box(
+                    Row(
                         modifier = Modifier
-                            .size(60.dp)
-                            .clip(CircleShape)
-                            .background(corCardSecundario),
-                        contentAlignment = Alignment.Center
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        if (bitmapProf != null) {
-                            Image(
-                                bitmap = bitmapProf,
-                                contentDescription = "Foto do personal",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
+                        Box(
+                            modifier = Modifier
+                                .size(60.dp)
+                                .clip(CircleShape)
+                                .background(corCardSecundario),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (bitmapProf != null) {
+                                Image(
+                                    bitmap = bitmapProf,
+                                    contentDescription = "Foto do personal",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.Person,
+                                    contentDescription = null,
+                                    tint = corDestaque,
+                                    modifier = Modifier.size(32.dp)
+                                )
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "SEU PERSONAL",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.8.sp,
+                                color = corDestaque
                             )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Filled.Person,
-                                contentDescription = null,
-                                tint = corDestaque,
-                                modifier = Modifier.size(32.dp)
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = nomeProfessor.ifBlank { "Personal Trainer" },
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = corTextoPrincipal,
+                                maxLines = 1
                             )
                         }
                     }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "SEU PERSONAL",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.8.sp,
-                            color = corDestaque
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = nomeProfessor.ifBlank { "Personal Trainer" },
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = corTextoPrincipal,
-                            maxLines = 1
-                        )
-                    }
                 }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = if (primeiroNomeAluno.isNotBlank()) "ALUNO • ${primeiroNomeAluno.uppercase()}" else "ALUNO",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 1.sp,
+                    color = corTextoSecundario
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = if (primeiroNomeAluno.isNotBlank()) "Seja bem-vindo, $primeiroNomeAluno!" else "Seja bem-vindo!",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = corTextoPrincipal
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "Acompanhe seus treinos, evolução de cargas e avaliações.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = corTextoSecundario
+                )
             }
         }
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 6.dp)
-        ) {
-            Text(
-                text = if (primeiroNomeAluno.isNotBlank()) "ALUNO • ${primeiroNomeAluno.uppercase()}" else "ALUNO",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 1.sp,
-                color = corTextoSecundario
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = if (primeiroNomeAluno.isNotBlank()) "Seja bem-vindo, $primeiroNomeAluno!" else "Seja bem-vindo!",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                color = corTextoPrincipal
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = "Acompanhe seus treinos, evolução de cargas e avaliações.",
-                style = MaterialTheme.typography.bodySmall,
-                color = corTextoSecundario
-            )
-        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()

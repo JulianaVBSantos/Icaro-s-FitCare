@@ -858,22 +858,20 @@ object CatalogoExerciciosStorage {
 @Composable
 fun DialogoCatalogoExercicios(
     context: Context,
+    permitirMultiSelecao: Boolean = false,
     onDismiss: () -> Unit,
-    onSelecionarItem: (ItemCatalogoExercicio) -> Unit
+    onSelecionarItem: (ItemCatalogoExercicio) -> Unit,
+    onSelecionarVarios: (List<ItemCatalogoExercicio>) -> Unit = {}
 ) {
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     var busca by remember { mutableStateOf("") }
     var grupoFiltro by remember { mutableStateOf("Todos") }
     var listaCatalogo by remember {
-        mutableStateOf(
-            CatalogoExerciciosStorage.listarTodosItens(
-                context
-            )
-        )
+        mutableStateOf(CatalogoExerciciosStorage.listarTodosItens(context))
     }
     var novoPersonalizado by remember { mutableStateOf("") }
-
+    val selecionadosMulti = remember { mutableStateMapOf<String, ItemCatalogoExercicio>() }
     val grupos = remember { listOf("Todos") + CatalogoExerciciosStorage.GRUPOS_MUSCULARES_DISPONIVEIS }
 
     val filtrados = remember(busca, grupoFiltro, listaCatalogo) {
@@ -985,20 +983,31 @@ fun DialogoCatalogoExercicios(
                                             color = if (temVideo) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
                                         )
                                     }
+                                    val jaMarcado = item.nome in selecionadosMulti
                                     Button(
                                         onClick = {
                                             focusManager.clearFocus()
                                             keyboardController?.hide()
-                                            onSelecionarItem(item)
+                                            if (permitirMultiSelecao) {
+                                                if (jaMarcado) selecionadosMulti.remove(item.nome)
+                                                else selecionadosMulti[item.nome] = item
+                                            } else {
+                                                onSelecionarItem(item)
+                                            }
                                         },
-                                        contentPadding = PaddingValues(
-                                            horizontal = 10.dp,
-                                            vertical = 4.dp
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = if (jaMarcado) androidx.compose.ui.graphics.Color(0xFF36844A)
+                                            else MaterialTheme.colorScheme.primary
                                         ),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                         modifier = Modifier.height(32.dp)
                                     ) {
                                         Text(
-                                            "+ Adicionar",
+                                            text = if (permitirMultiSelecao) {
+                                                if (jaMarcado) "✓ Marcado" else "+ Marcar"
+                                            } else {
+                                                "+ Adicionar"
+                                            },
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.Bold
                                         )
@@ -1046,8 +1055,19 @@ fun DialogoCatalogoExercicios(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Fechar")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (permitirMultiSelecao && selecionadosMulti.isNotEmpty()) {
+                    Button(
+                        onClick = {
+                            onSelecionarVarios(selecionadosMulti.values.toList())
+                        }
+                    ) {
+                        Text("Adicionar (${selecionadosMulti.size})")
+                    }
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Fechar")
+                }
             }
         }
     )
