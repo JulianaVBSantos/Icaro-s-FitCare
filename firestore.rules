@@ -82,17 +82,22 @@ service cloud.firestore {
 
     // O próprio usuário só atualiza o token de notificação ou a própria foto de perfil.
     // Não pode mudar perfil nem ativo.
-        allow update: if autenticado()
-            && request.auth.uid == usuarioId
-            && request.resource.data.diff(resource.data)
-                .affectedKeys()
-                .hasOnly(['fcmToken', 'fcmUpdatedAt', 'fotoPerfilBase64']);
+    allow update: if autenticado()
+        && request.auth.uid == usuarioId
+        && request.resource.data.diff(resource.data)
+            .affectedKeys()
+            .hasOnly([
+              'fcmToken',
+              'fcmUpdatedAt',
+              'fotoPerfilBase64'
+            ]);
+
 
 
       // A leitura do próprio documento NÃO exige professorAtivo(), para o app
       // conseguir detectar que a conta foi bloqueada.
       allow read: if (autenticado() && request.auth.uid == usuarioId)
-        || ehAdmin();
+  || ehAdmin();
 
       allow create, update, delete: if ehAdmin();
 
@@ -137,20 +142,10 @@ service cloud.firestore {
       // Avaliação direta sobre resource.data para suportar queries e listeners.
       // O admin lê o cadastro (contas e contagens), mas não as subcoleções.
       allow read: if ehAdmin()
-        || (
-          professorAtivo()
-          && resource.data.professorUid == request.auth.uid
-        )
-        || (
-          autenticado()
-          && resource.data.alunoAuthUid == request.auth.uid
-        )
-        || (
-          autenticado()
-          && resource.data.email is string
-          && request.auth.token.email is string
-          && resource.data.email.lower() == request.auth.token.email.lower()
-        );
+  || (professorAtivo() && resource.data.professorUid == request.auth.uid)
+  || (autenticado() && resource.data.alunoAuthUid == request.auth.uid)
+  || (autenticado() && resource.data.email is string && request.auth.token.email is string && resource.data.email.lower() == request.auth.token.email.lower());
+
 
       // Criação somente por professor ativo
       allow create: if professorAtivo()
@@ -350,8 +345,6 @@ service cloud.firestore {
           );
       }
     }
-
-
 
     // BLOQUEIO PADRÃO
     match /{document=**} {

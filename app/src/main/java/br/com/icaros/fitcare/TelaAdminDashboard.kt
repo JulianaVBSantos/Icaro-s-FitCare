@@ -1,4 +1,3 @@
-
 package br.com.icaros.fitcare
 
 import androidx.compose.foundation.Image
@@ -36,6 +35,15 @@ fun TelaAdminDashboard(
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    LaunchedEffect(Unit) {
+        if (temaEscuroAtivoState) {
+            temaEscuroAtivoState = false
+            context.getSharedPreferences("fitcare_sessao", android.content.Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("tema_escuro_ativo", false)
+                .apply()
+        }
+    }
 
     val dispositivoRepository = remember {
         DispositivoRepository(context)
@@ -690,92 +698,68 @@ fun TelaAdminDashboard(
         )
     }
 
-    // Diálogo de redefinição de senha
+    // Diálogo de redefinição de senha: envia e-mail de redefinição (gratuito, via Firebase Auth)
     if (mostrarDialogoSenha) {
+        var salvandoSenhaAdmin by remember { mutableStateOf(false) }
+
         AlertDialog(
             onDismissRequest = {
-                mostrarDialogoSenha = false
+                if (!salvandoSenhaAdmin) {
+                    mostrarDialogoSenha = false
+                }
             },
             title = {
                 Text("Redefinir senha")
             },
             text = {
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Profissional: ${profissionalSelecionado?.nome}",
+                        text = "Profissional: ${profissionalSelecionado?.nome.orEmpty()}",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Vamos enviar para o e-mail cadastrado do profissional um link " +
+                                "para ele criar uma nova senha. Se não chegar, peça para " +
+                                "conferir a caixa de spam.",
                         fontSize = 13.sp
-                    )
-
-                    Spacer(
-                        modifier = Modifier.height(12.dp)
-                    )
-
-                    OutlinedTextField(
-                        value = novaSenha,
-                        onValueChange = { novaSenha = it },
-                        label = { Text("Nova senha") },
-                        singleLine = true,
-                        visualTransformation =
-                            PasswordVisualTransformation()
-                    )
-
-                    Spacer(
-                        modifier = Modifier.height(8.dp)
-                    )
-
-                    OutlinedTextField(
-                        value = confirmarSenha,
-                        onValueChange = { confirmarSenha = it },
-                        label = { Text("Confirmar nova senha") },
-                        singleLine = true,
-                        visualTransformation =
-                            PasswordVisualTransformation()
                     )
                 }
             },
             confirmButton = {
                 TextButton(
+                    enabled = !salvandoSenhaAdmin,
                     onClick = {
-                        if (novaSenha.length < 8) {
-                            mensagemErro =
-                                "A senha deve ter pelo menos 8 caracteres."
-                            return@TextButton
-                        }
-
-                        if (novaSenha != confirmarSenha) {
-                            mensagemErro =
-                                "As senhas não coincidem."
-                            return@TextButton
-                        }
-
-                        val profissional = profissionalSelecionado
-
-                        if (profissional != null) {
-                            scope.launch {
-                                try {
-                                    usuarioRepository.redefinirSenhaProfissional(
-                                        professorId = profissional.id,
-                                        novaSenha = novaSenha
-                                    )
-
-                                    mostrarDialogoSenha = false
-                                    profissionalSelecionado = null
-                                    novaSenha = ""
-                                    confirmarSenha = ""
-                                    mensagemErro = null
-                                } catch (e: Exception) {
-                                    mensagemErro = e.message
-                                        ?: "Não foi possível redefinir a senha."
-                                }
+                        val profissional = profissionalSelecionado ?: return@TextButton
+                        scope.launch {
+                            salvandoSenhaAdmin = true
+                            try {
+                                val enviadoPara = usuarioRepository.redefinirSenhaProfissional(
+                                    professorId = profissional.id
+                                )
+                                mostrarDialogoSenha = false
+                                profissionalSelecionado = null
+                                mensagemErro = null
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "E-mail de redefinição enviado para $enviadoPara.",
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                            } catch (e: Exception) {
+                                mensagemErro = e.message
+                                    ?: "Não foi possível enviar o e-mail de redefinição."
+                            } finally {
+                                salvandoSenhaAdmin = false
                             }
                         }
                     }
                 ) {
-                    Text("SALVAR")
+                    Text(if (salvandoSenhaAdmin) "ENVIANDO..." else "ENVIAR E-MAIL")
                 }
             },
             dismissButton = {
                 TextButton(
+                    enabled = !salvandoSenhaAdmin,
                     onClick = {
                         mostrarDialogoSenha = false
                     }

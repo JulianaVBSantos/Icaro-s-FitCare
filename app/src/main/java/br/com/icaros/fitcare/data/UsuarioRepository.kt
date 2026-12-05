@@ -1,10 +1,14 @@
 package br.com.icaros.fitcare.data
 
+import com.google.firebase.auth.EmailAuthProvider
 import android.content.Context
 import android.util.Base64
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseNetworkException
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.FirebaseTooManyRequestsException
+import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
+import com.google.firebase.auth.FirebaseAuthWeakPasswordException
 import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.SetOptions
@@ -157,6 +161,7 @@ class UsuarioRepository(
     }
 
     // LOGIN DO ALUNO MULTI-DISPOSITIVO
+    // LOGIN DO ALUNO MULTI-DISPOSITIVO
     private suspend fun entrarAlunoFirebase(
         email: String,
         senha: String
@@ -165,8 +170,6 @@ class UsuarioRepository(
 
         val firebaseUser = try {
             auth.signInWithEmailAndPassword(email, senha).await().user
-        } catch (e: FirebaseNetworkException) {
-            throw IllegalStateException("Sem conexão com a internet. Verifique sua rede e tente novamente.")
         } catch (e: Exception) {
             val usuarioLocal = usuarioDao.buscarPorEmail(email)
             if (
@@ -306,6 +309,8 @@ class UsuarioRepository(
             throw e
         }
     }
+
+    // LOGIN DO PROFESSOR PELO FIREBASE
     // LOGIN DO PROFESSOR PELO FIREBASE
     private suspend fun entrarProfessorFirebase(
         email: String,
@@ -313,10 +318,7 @@ class UsuarioRepository(
     ): UsuarioEntity {
         val auth = FirebaseAuth.getInstance()
         val firebaseUser = try {
-            auth.signInWithEmailAndPassword(
-                email,
-                senha
-            ).await().user
+            auth.signInWithEmailAndPassword(email, senha).await().user
         } catch (e: FirebaseNetworkException) {
             throw IllegalStateException("Sem conexão com a internet. Verifique sua rede e tente novamente.")
         } catch (e: Exception) {
@@ -343,6 +345,7 @@ class UsuarioRepository(
                     "Esta conta não possui autorização ativa para acessar o perfil de professor."
                 )
             }
+
             val nomeRemoto = documento.getString("nome")?.takeIf { it.isNotBlank() }
                 ?: firebaseUser.displayName?.takeIf { it.isNotBlank() }
                 ?: email.substringBefore("@")
@@ -405,6 +408,7 @@ class UsuarioRepository(
             throw e
         }
     }
+
     private fun obterFirebaseAppSecundario(): FirebaseApp {
         return try {
             FirebaseApp.getInstance(NOME_FIREBASE_APP_SECUNDARIO)
@@ -418,6 +422,7 @@ class UsuarioRepository(
             )
         }
     }
+
     // LOGIN ADMINISTRATIVO
     private suspend fun entrarAdminFirebase(
         email: String,
@@ -486,6 +491,7 @@ class UsuarioRepository(
             throw e
         }
     }
+
     private suspend fun registrarConfiguracaoAdmin(uid: String) {
         require(uid == UID_ADMIN_AUTORIZADO) {
             "UID administrativo não autorizado."
@@ -502,6 +508,7 @@ class UsuarioRepository(
             )
             .await()
     }
+
     // CRIAÇÃO DO ADMINISTRADOR INICIAL
     suspend fun criarAdminInicial(
         nome: String,
@@ -561,6 +568,7 @@ class UsuarioRepository(
         SessaoUsuario.iniciar(adminAutenticado)
         return adminAutenticado
     }
+
     // CADASTRO DE PROFESSOR
     suspend fun cadastrarProfessor(
         nome: String,
@@ -625,6 +633,7 @@ class UsuarioRepository(
                     SetOptions.merge()
                 )
                 .await()
+
             val existenteNoRoom = usuarioDao.buscarPorFirebaseUid(uidProfessor)
                 ?: usuarioDao.buscarPorEmail(emailNormalizado)
             return if (existenteNoRoom != null) {
@@ -666,6 +675,7 @@ class UsuarioRepository(
             authSecundario.signOut()
         }
     }
+
     // CADASTRO DE ALUNO (COM VALIDAÇÃO CONSISTENTE NO FIREBASE AUTH)
     suspend fun cadastrarAluno(
         nome: String,
@@ -753,6 +763,7 @@ class UsuarioRepository(
         val id = usuarioDao.inserir(usuario)
         return usuario.copy(id = id)
     }
+
     // LOGIN
     suspend fun entrar(
         email: String,
@@ -790,6 +801,7 @@ class UsuarioRepository(
             senha = senha
         )
     }
+
     suspend fun autenticar(
         email: String,
         senha: String,
@@ -797,11 +809,13 @@ class UsuarioRepository(
     ): UsuarioEntity? {
         return entrar(email, senha, perfilEsperado)
     }
+
     // BUSCAS E RETOMADA DE SESSÃO
     suspend fun buscarPorId(id: Long): UsuarioEntity? {
         if (id <= 0) return null
         return usuarioDao.buscarPorId(id)
     }
+
     suspend fun buscarUsuarioAtivoPorId(
         id: Long
     ): UsuarioEntity? {
@@ -855,6 +869,7 @@ class UsuarioRepository(
         ) return null
         return usuario
     }
+
     // ADMINISTRAÇÃO DE PROFESSORES
     suspend fun listarProfissionaisParaAdmin(): List<UsuarioEntity> {
         exigirAdminAtivo()
@@ -932,6 +947,7 @@ class UsuarioRepository(
         }
         return usuarioDao.listarProfissionaisParaAdmin()
     }
+
     suspend fun alterarStatusProfissional(
         professorId: Long,
         ativo: Boolean
@@ -965,23 +981,7 @@ class UsuarioRepository(
             "Não foi possível atualizar a autorização do professor."
         }
     }
-    suspend fun redefinirSenhaProfissional(
-        professorId: Long,
-        novaSenha: String
-    ) {
-        exigirAdminAtivo()
-        require(professorId > 0) {
-            "Professor inválido."
-        }
-        val professor = usuarioDao.buscarPorId(professorId)
-            ?: throw IllegalArgumentException("Professor não encontrado.")
-        require(professor.perfil == PERFIL_PROFESSOR) {
-            "A conta informada não pertence a um professor."
-        }
-        FirebaseAuth.getInstance()
-            .sendPasswordResetEmail(professor.email.trim().lowercase())
-            .await()
-    }
+
     suspend fun excluirContaProfissional(
         professorId: Long
     ) {
@@ -1012,6 +1012,7 @@ class UsuarioRepository(
             "Não foi possível excluir a conta profissional."
         }
     }
+
     // VÍNCULO ALUNO / PROFESSOR
     suspend fun vincularAlunoAoProfessor(
         alunoUsuarioId: Long,
@@ -1045,6 +1046,7 @@ class UsuarioRepository(
             "Não foi possível atualizar o vínculo do aluno."
         }
     }
+
     suspend fun alunoPossuiAcesso(alunoId: Long): Boolean {
         require(alunoId > 0) {
             "Aluno inválido."
@@ -1089,69 +1091,50 @@ class UsuarioRepository(
             false
         }
     }
-    suspend fun redefinirSenhaDoAluno(
-        alunoId: Long,
-        novaSenha: String
-    ) {
-        val professor = exigirProfessorAtivo()
-        require(novaSenha.length >= 8) {
-            "A senha deve ter pelo menos 8 caracteres."
+
+    // REDEFINIÇÃO DE SENHA POR E-MAIL (gratuito, via Firebase Authentication).
+    // Nenhuma senha é guardada no Firestore: a pessoa recebe um link e cria a nova senha.
+    suspend fun enviarEmailRedefinicaoSenha(email: String) {
+        val emailLimpo = email.trim().lowercase()
+        require(android.util.Patterns.EMAIL_ADDRESS.matcher(emailLimpo).matches()) {
+            "Informe um e-mail válido."
         }
-        require(
-            usuarioDao.alunoPertenceAoProfessor(alunoId, professor.id)
-        ) {
-            "Você não tem permissão para alterar a senha deste aluno."
-        }
-        val database = FitCareDatabase.getDatabase(context)
-        val aluno = database.alunoDao().buscarPorIdDireto(alunoId)
-            ?: throw IllegalStateException("Cadastro do aluno não encontrado.")
-        val emailNormalizado = aluno.email.trim().lowercase()
-        var usuarioAluno = usuarioDao.buscarPorAlunoId(alunoId)
-        if (usuarioAluno == null) {
-            val idNovo = usuarioDao.inserir(
-                UsuarioEntity(
-                    nome = aluno.nome,
-                    email = emailNormalizado,
-                    senhaHash = gerarHashSenha(novaSenha),
-                    perfil = PERFIL_ALUNO,
-                    alunoId = alunoId,
-                    professorId = professor.id
-                )
-            )
-            usuarioAluno = usuarioDao.buscarPorId(idNovo)
-        } else {
-            usuarioDao.atualizarSenha(
-                id = usuarioAluno.id,
-                senhaHash = gerarHashSenha(novaSenha)
-            )
-        }
-        val appSecundario = obterFirebaseAppSecundario()
-        val authSecundario = FirebaseAuth.getInstance(appSecundario)
         try {
-            val criado = try {
-                authSecundario.createUserWithEmailAndPassword(
-                    emailNormalizado,
-                    novaSenha
-                ).await().user
-            } catch (e: FirebaseAuthUserCollisionException) {
-                null
-            }
-            if (criado != null) {
-                usuarioDao.atualizarFirebaseUid(usuarioAluno!!.id, criado.uid)
-                if (!aluno.firebaseId.isNullOrBlank()) {
-                    FirebaseFirestore.getInstance()
-                        .collection("alunos")
-                        .document(aluno.firebaseId)
-                        .update("alunoAuthUid", criado.uid)
-                        .await()
-                }
-            } else {
-                authSecundario.sendPasswordResetEmail(emailNormalizado).await()
-            }
-        } finally {
-            authSecundario.signOut()
+            FirebaseAuth.getInstance().sendPasswordResetEmail(emailLimpo).await()
+        } catch (e: FirebaseNetworkException) {
+            throw IllegalStateException("Sem conexão com a internet. Verifique sua rede e tente novamente.")
+        } catch (e: FirebaseTooManyRequestsException) {
+            throw IllegalStateException("Muitas tentativas. Aguarde alguns minutos e tente novamente.")
+        } catch (e: Exception) {
+            // Não revela se o e-mail existe ou não.
         }
     }
+
+    // ADMIN -> PROFESSOR: envia o e-mail de redefinição e devolve o endereço usado.
+    suspend fun redefinirSenhaProfissional(professorId: Long): String {
+        exigirAdminAtivo()
+        require(professorId > 0) { "Professor inválido." }
+        val professor = usuarioDao.buscarPorId(professorId)
+            ?: throw IllegalArgumentException("Professor não encontrado.")
+        require(professor.perfil == PERFIL_PROFESSOR) {
+            "A conta informada não pertence a um professor."
+        }
+        enviarEmailRedefinicaoSenha(professor.email)
+        return professor.email.trim().lowercase()
+    }
+
+    // PROFESSOR -> ALUNO: envia o e-mail de redefinição e devolve o endereço usado.
+    suspend fun redefinirSenhaDoAluno(alunoId: Long): String {
+        val professor = exigirProfessorAtivo()
+        require(usuarioDao.alunoPertenceAoProfessor(alunoId, professor.id)) {
+            "Você não tem permissão para alterar a senha deste aluno."
+        }
+        val aluno = FitCareDatabase.getDatabase(context).alunoDao().buscarPorIdDireto(alunoId)
+            ?: throw IllegalStateException("Cadastro do aluno não encontrado.")
+        enviarEmailRedefinicaoSenha(aluno.email)
+        return aluno.email.trim().lowercase()
+    }
+
     // VALIDAÇÃO DE SESSÃO
     private suspend fun exigirProfessorAtivo(): UsuarioEntity {
         val sessao = SessaoUsuario.usuarioAtual
@@ -1168,6 +1151,7 @@ class UsuarioRepository(
         }
         return professor
     }
+
     private suspend fun exigirAdminAtivo(): UsuarioEntity {
         val sessao = SessaoUsuario.usuarioAtual
             ?: throw IllegalStateException("Nenhum administrador está conectado.")
@@ -1185,11 +1169,13 @@ class UsuarioRepository(
         }
         return admin
     }
+
     // ENCERRAR SESSÃO
     fun sair() {
         FirebaseAuth.getInstance().signOut()
         SessaoUsuario.encerrar()
     }
+
     // VALIDAÇÃO DE CADASTRO
     private fun validarCadastro(
         nome: String,
@@ -1208,6 +1194,7 @@ class UsuarioRepository(
             "A senha deve possuir pelo menos 8 caracteres."
         }
     }
+
     // HASH PBKDF2-HMAC-SHA256
     private fun gerarHashSenha(senha: String): String {
         val salt = ByteArray(16)
@@ -1268,6 +1255,7 @@ class UsuarioRepository(
             spec.clearPassword()
         }
     }
+
     // ADMINISTRADOR
     suspend fun existeAdministrador(): Boolean {
         if (usuarioDao.contarAdmins() > 0) {
@@ -1284,4 +1272,54 @@ class UsuarioRepository(
             true
         }
     }
+
+    suspend fun alterarMinhaSenha(
+        senhaAtual: String,
+        novaSenha: String
+    ) {
+        require(senhaAtual.isNotBlank()) { "Digite sua senha atual." }
+        require(novaSenha.length >= 8) { "A nova senha deve ter pelo menos 8 caracteres." }
+        require(senhaAtual != novaSenha) { "A nova senha deve ser diferente da senha antiga." }
+
+        val sessao = SessaoUsuario.usuarioAtual
+            ?: throw IllegalStateException("Nenhum usuário conectado.")
+        val firebaseUser = FirebaseAuth.getInstance().currentUser
+            ?: throw IllegalStateException("Sessão expirada. Entre novamente.")
+        val emailUsuario = firebaseUser.email?.takeIf { it.isNotBlank() }
+            ?: sessao.email.trim().lowercase()
+
+        try {
+            firebaseUser.reauthenticate(
+                EmailAuthProvider.getCredential(emailUsuario, senhaAtual)
+            ).await()
+        } catch (e: FirebaseAuthInvalidCredentialsException) {
+            throw IllegalArgumentException("Senha atual incorreta.")
+        } catch (e: FirebaseTooManyRequestsException) {
+            throw IllegalStateException("Muitas tentativas. Aguarde alguns minutos e tente novamente.")
+        } catch (e: FirebaseNetworkException) {
+            throw IllegalStateException("Sem conexão com a internet.")
+        } catch (e: Exception) {
+            throw IllegalStateException("Não foi possível confirmar a senha atual. Tente novamente.")
+        }
+
+        try {
+            firebaseUser.updatePassword(novaSenha).await()
+        } catch (e: FirebaseAuthWeakPasswordException) {
+            throw IllegalArgumentException("A nova senha é muito fraca. Use letras, números e símbolos.")
+        } catch (e: FirebaseNetworkException) {
+            throw IllegalStateException("Sem conexão com a internet.")
+        } catch (e: Exception) {
+            throw IllegalStateException("Não foi possível alterar a senha. Saia, entre novamente e tente de novo.")
+        }
+
+        usuarioDao.atualizarSenha(
+            id = sessao.id,
+            senhaHash = gerarHashSenha(novaSenha)
+        )
+        context.getSharedPreferences("fitcare_sessao", Context.MODE_PRIVATE)
+            .edit()
+            .remove("troca_senha_obrigatoria_${firebaseUser.uid}")
+            .apply()
+    }
+
 }

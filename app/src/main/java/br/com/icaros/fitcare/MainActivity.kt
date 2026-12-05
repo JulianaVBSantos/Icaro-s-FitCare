@@ -698,7 +698,7 @@ fun FitCareApp(
                     tela != AppScreen.Dashboard &&
                     tela != AppScreen.AdminDashboard
         ) {
-        if (tela == AppScreen.Login && perfilSelecionado != null && !alunoAutenticado) {
+            if (tela == AppScreen.Login && perfilSelecionado != null && !alunoAutenticado) {
                 perfilSelecionado = null
             } else {
                 tela = when (tela) {
@@ -931,7 +931,7 @@ fun FitCareApp(
                                 respostaRepository = respostaAnamneseRepository,
                                 documentoRepository = anamneseRepository,
                                 alunoRepository = repository,
-                                onSair = {
+                                usuarioRepository = usuarioRepository, onSair = {
                                     val usuarioSaindo = SessaoUsuario.usuarioAtual
                                     val uidSaindo = FirebaseAuth.getInstance().currentUser?.uid
                                     scopeGlobal.launch {
@@ -1056,6 +1056,7 @@ fun FitCareApp(
                             repository = repository,
                             treinoRepository = treinoRepository,
                             anamneseAtribuidaRepository = anamneseAtribuidaRepository,
+                            usuarioRepository = usuarioRepository,
                             onAlunos = {
                                 filtroInicialAlunos = "Todos"
                                 tela = AppScreen.Alunos
@@ -2288,7 +2289,7 @@ fun TelaLogin(
                     }
                 }
             )
-            if (perfil == "ALUNO") {
+            if (perfil == "ALUNO" || perfil == "PROFESSOR") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
@@ -2417,10 +2418,16 @@ fun TelaLogin(
             }
         }
     }
-    if (mostrarAjudaSenha && perfil == "ALUNO") {
+    if (mostrarAjudaSenha && (perfil == "ALUNO" || perfil == "PROFESSOR")) {
+        var emailRecuperacao by remember { mutableStateOf(email.trim()) }
+        var enviandoRecuperacao by remember { mutableStateOf(false) }
+        var mensagemRecuperacao by remember { mutableStateOf<String?>(null) }
+        var recuperacaoEnviada by remember { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = {
-                mostrarAjudaSenha = false
+                if (!enviandoRecuperacao) {
+                    mostrarAjudaSenha = false
+                }
             },
             title = {
                 Text(
@@ -2430,21 +2437,64 @@ fun TelaLogin(
                 )
             },
             text = {
-                Text(
-                    text = "Para redefinir sua senha, entre em contato " +
-                            "com seu professor e solicite a recuperação " +
-                            "do acesso à sua conta.\n\n" +
-                            "Após a redefinição, você poderá entrar " +
-                            "normalmente utilizando sua nova senha."
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Informe o e-mail da sua conta. Enviaremos um link " +
+                                "para você criar uma nova senha."
+                    )
+                    OutlinedTextField(
+                        value = emailRecuperacao,
+                        onValueChange = {
+                            emailRecuperacao = it
+                            mensagemRecuperacao = null
+                        },
+                        label = { Text("E-mail") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    mensagemRecuperacao?.let {
+                        Text(
+                            text = it,
+                            color = if (recuperacaoEnviada) Color(0xFF2E7D32) else Color(0xFFD32F2F),
+                            fontSize = 12.sp
+                        )
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
+                    enabled = !enviandoRecuperacao && !recuperacaoEnviada,
+                    onClick = {
+                        scope.launch {
+                            enviandoRecuperacao = true
+                            try {
+                                usuarioRepository.enviarEmailRedefinicaoSenha(emailRecuperacao)
+                                recuperacaoEnviada = true
+                                mensagemRecuperacao =
+                                    "Se este e-mail estiver cadastrado, você receberá " +
+                                            "o link em instantes. Confira também a caixa de spam."
+                            } catch (e: Exception) {
+                                recuperacaoEnviada = false
+                                mensagemRecuperacao = e.message
+                                    ?: "Não foi possível enviar o e-mail."
+                            } finally {
+                                enviandoRecuperacao = false
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (enviandoRecuperacao) "ENVIANDO..." else "ENVIAR LINK")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !enviandoRecuperacao,
                     onClick = {
                         mostrarAjudaSenha = false
                     }
                 ) {
-                    Text("ENTENDI")
+                    Text("FECHAR")
                 }
             },
             shape = RoundedCornerShape(16.dp)
@@ -2470,6 +2520,7 @@ fun TelaDashboard(
     repository: AlunoRepository,
     treinoRepository: TreinoRepository,
     anamneseAtribuidaRepository: AnamneseAtribuidaRepository,
+    usuarioRepository: UsuarioRepository,
     onAlunos: () -> Unit,
     onFiltrarAlunos: (String) -> Unit = { onAlunos() },
     onCadastrarAluno: () -> Unit,
@@ -2484,6 +2535,16 @@ fun TelaDashboard(
     val context = LocalContext.current
     var pesquisa by remember { mutableStateOf("") }
     var mostrarNotificacoes by remember { mutableStateOf(false) }
+    val uidProfLogado = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+    val prefsSessaoProf = remember {
+        context.getSharedPreferences(PREFERENCIAS_SESSAO, Context.MODE_PRIVATE)
+    }
+    var mostrarDialogoAlterarSenha by remember(uidProfLogado) {
+        mutableStateOf(
+            uidProfLogado.isNotBlank() &&
+                    prefsSessaoProf.getBoolean("troca_senha_obrigatoria_$uidProfLogado", false)
+        )
+    }
     var statusSincronizacao by remember { mutableStateOf("Sincronizado") }
     var nuvemSincronizada by remember { mutableStateOf(true) }
 
@@ -2754,7 +2815,7 @@ fun TelaDashboard(
                     largura = 135.dp,
                     altura = 62.dp
                 )
-                Row(
+                Row( // cabeçalho
                     modifier = Modifier.align(Alignment.CenterEnd),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -2839,7 +2900,8 @@ fun TelaDashboard(
                         }
                         if (!fotoRemota.isNullOrBlank()) {
                             fotoProfBase64 = fotoRemota
-                            prefsProf.edit().putString("foto_prof_b64_$uidProfAtual", fotoRemota).apply()
+                            prefsProf.edit().putString("foto_prof_b64_$uidProfAtual", fotoRemota)
+                                .apply()
                         }
                     } catch (_: Exception) {
                     }
@@ -2898,15 +2960,28 @@ fun TelaDashboard(
                             scopeDash.launch(Dispatchers.IO) {
                                 try {
                                     val out = java.io.ByteArrayOutputStream()
-                                    bitmapRecortado.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, out)
-                                    val b64 = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
+                                    bitmapRecortado.compress(
+                                        android.graphics.Bitmap.CompressFormat.JPEG,
+                                        80,
+                                        out
+                                    )
+                                    val b64 = android.util.Base64.encodeToString(
+                                        out.toByteArray(),
+                                        android.util.Base64.NO_WRAP
+                                    )
 
                                     withContext(Dispatchers.Main) {
                                         fotoProfBase64 = b64
                                         if (uidProfAtual.isNotBlank()) {
-                                            prefsProf.edit().putString("foto_prof_b64_$uidProfAtual", b64).apply()
+                                            prefsProf.edit()
+                                                .putString("foto_prof_b64_$uidProfAtual", b64)
+                                                .apply()
                                         }
-                                        Toast.makeText(context, "Foto de perfil atualizada!", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(
+                                            context,
+                                            "Foto de perfil atualizada!",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
                                     }
 
                                     val uid = FirebaseAuth.getInstance().currentUser?.uid
@@ -2921,7 +2996,8 @@ fun TelaDashboard(
                                                 .await()
                                         }
                                         val alunosSnap = runCatching {
-                                            dbFs.collection("alunos").whereEqualTo("professorUid", uid).get().await()
+                                            dbFs.collection("alunos")
+                                                .whereEqualTo("professorUid", uid).get().await()
                                         }.getOrNull()
                                         if (alunosSnap != null) {
                                             for (docAl in alunosSnap.documents) {
@@ -2939,7 +3015,11 @@ fun TelaDashboard(
                                     }
                                 } catch (e: Exception) {
                                     withContext(Dispatchers.Main) {
-                                        Toast.makeText(context, "Erro ao processar foto: ${e.message}", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(
+                                            context,
+                                            "Erro ao processar foto: ${e.message}",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
                                     }
                                 }
                             }
@@ -3329,6 +3409,13 @@ fun TelaDashboard(
                     Text("Fechar", color = AzulPrincipal)
                 }
             }
+        )
+    }
+    if (mostrarDialogoAlterarSenha) {
+        DialogoAlterarMinhaSenha(
+            usuarioRepository = usuarioRepository,
+            obrigatoria = true,
+            onDismiss = { mostrarDialogoAlterarSenha = false }
         )
     }
 }
@@ -5721,7 +5808,7 @@ fun TelaPerfilAluno(
             }
         )
     }
-    // Diálogo Redefinir Senha do Aluno (já exibe nome e e-mail do cadastro do aluno)
+    // Diálogo Redefinir Senha do Aluno: envia e-mail de redefinição (gratuito, via Firebase Auth)
     if (mostrarDialogoRedefinirSenha) {
         AlertDialog(
             onDismissRequest = {
@@ -5745,36 +5832,17 @@ fun TelaPerfilAluno(
                         color = TextoPrincipal
                     )
                     Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedTextField(
-                        value = novaSenhaAluno,
-                        onValueChange = { novaSenhaAluno = it },
-                        label = { Text("Nova senha") },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation()
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = confirmarNovaSenhaAluno,
-                        onValueChange = { confirmarNovaSenhaAluno = it },
-                        label = { Text("Confirmar nova senha") },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation()
+                    Text(
+                        text = "Vamos enviar para esse e-mail um link para o aluno criar uma nova senha. " +
+                                "Se não chegar, peça para conferir a caixa de spam.",
+                        fontSize = 13.sp,
+                        color = TextoPrincipal
                     )
                     if (erroRedefinicaoSenha.isNotBlank()) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             text = erroRedefinicaoSenha,
                             color = Color.Red,
-                            fontSize = 12.sp
-                        )
-                    }
-                    if (sucessoRedefinicaoSenha.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = sucessoRedefinicaoSenha,
-                            color = Color(0xFF2E7D32),
                             fontSize = 12.sp
                         )
                     }
@@ -5785,36 +5853,21 @@ fun TelaPerfilAluno(
                     enabled = !carregandoRedefinicaoSenha,
                     onClick = {
                         erroRedefinicaoSenha = ""
-                        if (novaSenhaAluno.length < 8) {
-                            erroRedefinicaoSenha =
-                                "A senha deve ter pelo menos 8 caracteres."
-                            return@TextButton
-                        }
-                        if (novaSenhaAluno != confirmarNovaSenhaAluno) {
-                            erroRedefinicaoSenha =
-                                "As senhas não coincidem."
-                            return@TextButton
-                        }
                         carregandoRedefinicaoSenha = true
                         scope.launch {
                             try {
-                                usuarioRepository.redefinirSenhaDoAluno(
-                                    alunoId = alunoId,
-                                    novaSenha = novaSenhaAluno
+                                val enviadoPara = usuarioRepository.redefinirSenhaDoAluno(
+                                    alunoId = alunoId
                                 )
-                                sucessoRedefinicaoSenha =
-                                    "Senha redefinida com sucesso."
-                                novaSenhaAluno = ""
-                                confirmarNovaSenhaAluno = ""
                                 android.widget.Toast.makeText(
                                     contextoEventosPerfil,
-                                    "Senha do aluno atualizada.",
+                                    "E-mail de redefinição enviado para $enviadoPara.",
                                     android.widget.Toast.LENGTH_LONG
                                 ).show()
                                 mostrarDialogoRedefinirSenha = false
                             } catch (e: Exception) {
                                 erroRedefinicaoSenha = e.message
-                                    ?: "Não foi possível redefinir a senha."
+                                    ?: "Não foi possível enviar o e-mail de redefinição."
                             } finally {
                                 carregandoRedefinicaoSenha = false
                             }
@@ -5823,9 +5876,9 @@ fun TelaPerfilAluno(
                 ) {
                     Text(
                         if (carregandoRedefinicaoSenha) {
-                            "Salvando..."
+                            "Enviando..."
                         } else {
-                            "Salvar nova senha"
+                            "Enviar e-mail"
                         }
                     )
                 }
@@ -10255,6 +10308,7 @@ fun TelaDetalhesTreino(
         }
     }
 }
+
 @Composable
 fun DialogoRecorteCircularFoto(
     uri: android.net.Uri,
@@ -10265,7 +10319,8 @@ fun DialogoRecorteCircularFoto(
     val bitmapOriginal = remember(uri) {
         runCatching {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                val source = android.graphics.ImageDecoder.createSource(context.contentResolver, uri)
+                val source =
+                    android.graphics.ImageDecoder.createSource(context.contentResolver, uri)
                 android.graphics.ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
                     decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
                     decoder.setTargetSampleSize(2)
@@ -10317,8 +10372,10 @@ fun DialogoRecorteCircularFoto(
                             .pointerInput(Unit) {
                                 detectDragGestures { change, dragAmount ->
                                     change.consume()
-                                    val maxOffX = ((baseW * escala - tamanhoCaixaPx) / 2f).coerceAtLeast(0f)
-                                    val maxOffY = ((baseH * escala - tamanhoCaixaPx) / 2f).coerceAtLeast(0f)
+                                    val maxOffX =
+                                        ((baseW * escala - tamanhoCaixaPx) / 2f).coerceAtLeast(0f)
+                                    val maxOffY =
+                                        ((baseH * escala - tamanhoCaixaPx) / 2f).coerceAtLeast(0f)
                                     offsetX = (offsetX + dragAmount.x).coerceIn(-maxOffX, maxOffX)
                                     offsetY = (offsetY + dragAmount.y).coerceIn(-maxOffY, maxOffY)
                                 }
@@ -10343,8 +10400,22 @@ fun DialogoRecorteCircularFoto(
                         )
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             val path = androidx.compose.ui.graphics.Path().apply {
-                                addRect(androidx.compose.ui.geometry.Rect(0f, 0f, size.width, size.height))
-                                addOval(androidx.compose.ui.geometry.Rect(0f, 0f, size.width, size.height))
+                                addRect(
+                                    androidx.compose.ui.geometry.Rect(
+                                        0f,
+                                        0f,
+                                        size.width,
+                                        size.height
+                                    )
+                                )
+                                addOval(
+                                    androidx.compose.ui.geometry.Rect(
+                                        0f,
+                                        0f,
+                                        size.width,
+                                        size.height
+                                    )
+                                )
                                 fillType = androidx.compose.ui.graphics.PathFillType.EvenOdd
                             }
                             drawPath(path = path, color = Color.Black.copy(alpha = 0.62f))
@@ -10366,8 +10437,10 @@ fun DialogoRecorteCircularFoto(
                             value = escala,
                             onValueChange = { novaEscala ->
                                 escala = novaEscala
-                                val maxOffX = ((baseW * escala - tamanhoCaixaPx) / 2f).coerceAtLeast(0f)
-                                val maxOffY = ((baseH * escala - tamanhoCaixaPx) / 2f).coerceAtLeast(0f)
+                                val maxOffX =
+                                    ((baseW * escala - tamanhoCaixaPx) / 2f).coerceAtLeast(0f)
+                                val maxOffY =
+                                    ((baseH * escala - tamanhoCaixaPx) / 2f).coerceAtLeast(0f)
                                 offsetX = offsetX.coerceIn(-maxOffX, maxOffX)
                                 offsetY = offsetY.coerceIn(-maxOffY, maxOffY)
                             },
@@ -10394,7 +10467,8 @@ fun DialogoRecorteCircularFoto(
                     val visW = baseW * escala
                     val visH = baseH * escala
 
-                    val leftFrac = (((visW - tamanhoCaixaPx) / 2f - offsetX) / visW).coerceIn(0f, 1f)
+                    val leftFrac =
+                        (((visW - tamanhoCaixaPx) / 2f - offsetX) / visW).coerceIn(0f, 1f)
                     val topFrac = (((visH - tamanhoCaixaPx) / 2f - offsetY) / visH).coerceIn(0f, 1f)
                     val sizeFracW = (tamanhoCaixaPx / visW).coerceIn(0.05f, 1f - leftFrac)
                     val sizeFracH = (tamanhoCaixaPx / visH).coerceIn(0.05f, 1f - topFrac)
@@ -10404,8 +10478,10 @@ fun DialogoRecorteCircularFoto(
                     val cropW = (sizeFracW * bmp.width).toInt().coerceIn(1, bmp.width - cropX)
                     val cropH = (sizeFracH * bmp.height).toInt().coerceIn(1, bmp.height - cropY)
 
-                    val recortado = android.graphics.Bitmap.createBitmap(bmp, cropX, cropY, cropW, cropH)
-                    val final160 = android.graphics.Bitmap.createScaledBitmap(recortado, 160, 160, true)
+                    val recortado =
+                        android.graphics.Bitmap.createBitmap(bmp, cropX, cropY, cropW, cropH)
+                    val final160 =
+                        android.graphics.Bitmap.createScaledBitmap(recortado, 160, 160, true)
                     onConfirmar(final160)
                 }
             ) {
@@ -10418,4 +10494,248 @@ fun DialogoRecorteCircularFoto(
             }
         }
     )
+}
+
+@Composable
+fun DialogoAlterarMinhaSenha(
+    usuarioRepository: UsuarioRepository,
+    obrigatoria: Boolean = false,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var senhaAntiga by remember { mutableStateOf("") }
+    var novaSenha by remember { mutableStateOf("") }
+    var confirmarNovaSenha by remember { mutableStateOf("") }
+
+    var verSenhaAntiga by remember { mutableStateOf(false) }
+    var verNovaSenha by remember { mutableStateOf(false) }
+    var verConfirmarSenha by remember { mutableStateOf(false) }
+
+    var salvando by remember { mutableStateOf(false) }
+    var erro by remember { mutableStateOf<String?>(null) }
+
+    val formularioValido = senhaAntiga.isNotBlank() &&
+            novaSenha.length >= 8 &&
+            confirmarNovaSenha == novaSenha
+
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = { if (!salvando && !obrigatoria) onDismiss() }
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(24.dp),
+            color = Branco,
+            shadowElevation = 8.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(22.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Alterar senha",
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextoPrincipal
+                    )
+                    if (!obrigatoria) {
+                        TextButton(
+                            enabled = !salvando,
+                            onClick = onDismiss,
+                            contentPadding = PaddingValues(0.dp)
+                        ) {
+                            Text("✕", fontSize = 18.sp, color = TextoSecundario)
+                        }
+                    }
+                }
+
+                // Banner informativo (estilo da imagem)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            color = if (temaEscuroAtivoState) Color(0xFF2B2416) else Color(
+                                0xFFFFF4E5
+                            ),
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .background(Color(0xFFF59E0B), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "!",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Text(
+                        text = "A nova senha deve ter no mínimo 8 caracteres e será sincronizada imediatamente em todos os seus dispositivos.",
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        color = if (temaEscuroAtivoState) Color(0xFFFCD34D) else Color(0xFF78350F),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // Campo 1: Senha antiga
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Senha antiga",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextoSecundario
+                    )
+                    OutlinedTextField(
+                        value = senhaAntiga,
+                        onValueChange = { senhaAntiga = it; erro = null },
+                        placeholder = { Text("Digite sua senha atual.", fontSize = 14.sp) },
+                        singleLine = true,
+                        visualTransformation = if (verSenhaAntiga) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { verSenhaAntiga = !verSenhaAntiga }) {
+                                Icon(
+                                    imageVector = if (verSenhaAntiga) Icons.Filled.Visibility else Icons.Filled.VisibilityOff,
+                                    contentDescription = "Mostrar ou ocultar senha antiga",
+                                    tint = TextoSecundario
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                // Campo 2: Nova senha
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Nova senha",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextoSecundario
+                    )
+                    OutlinedTextField(
+                        value = novaSenha,
+                        onValueChange = { novaSenha = it; erro = null },
+                        placeholder = { Text("Insira uma nova senha.", fontSize = 14.sp) },
+                        singleLine = true,
+                        visualTransformation = if (verNovaSenha) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { verNovaSenha = !verNovaSenha }) {
+                                Icon(
+                                    imageVector = if (verNovaSenha) Icons.Filled.Visibility else Icons.Filled.VisibilityOff,
+                                    contentDescription = "Mostrar ou ocultar nova senha",
+                                    tint = TextoSecundario
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                // Campo 3: Confirmar nova senha
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Confirmar nova senha",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextoSecundario
+                    )
+                    OutlinedTextField(
+                        value = confirmarNovaSenha,
+                        onValueChange = { confirmarNovaSenha = it; erro = null },
+                        placeholder = {
+                            Text(
+                                "Digite a sua nova senha novamente",
+                                fontSize = 14.sp
+                            )
+                        },
+                        singleLine = true,
+                        visualTransformation = if (verConfirmarSenha) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { verConfirmarSenha = !verConfirmarSenha }) {
+                                Icon(
+                                    imageVector = if (verConfirmarSenha) Icons.Filled.Visibility else Icons.Filled.VisibilityOff,
+                                    contentDescription = "Mostrar ou ocultar confirmação de senha",
+                                    tint = TextoSecundario
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                erro?.let {
+                    Text(
+                        text = it,
+                        color = Color(0xFFD32F2F),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                // Botão Confirmar (estilo pílula da imagem)
+                Button(
+                    enabled = formularioValido && !salvando,
+                    onClick = {
+                        scope.launch {
+                            salvando = true
+                            erro = null
+                            try {
+                                usuarioRepository.alterarMinhaSenha(
+                                    senhaAtual = senhaAntiga,
+                                    novaSenha = novaSenha
+                                )
+                                Toast.makeText(
+                                    context,
+                                    "Senha alterada com sucesso!",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                onDismiss()
+                            } catch (e: Exception) {
+                                erro = e.message ?: "Não foi possível alterar a senha."
+                            } finally {
+                                salvando = false
+                            }
+                        }
+                    },
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AzulPrincipal,
+                        disabledContainerColor = AzulPrincipal.copy(alpha = 0.35f),
+                        contentColor = Color.White,
+                        disabledContentColor = Color.White.copy(alpha = 0.85f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                ) {
+                    Text(
+                        text = if (salvando) "Confirmando..." else "Confirmar",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
 }
