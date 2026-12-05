@@ -236,7 +236,8 @@ fun TelaAreaAluno(
     respostaRepository: RespostaAnamneseRepository,
     documentoRepository: AnamneseRepository,
     alunoRepository: AlunoRepository,
-    onSair: () -> Unit
+    onSair: () -> Unit,
+    usuarioRepository: UsuarioRepository,
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -505,6 +506,14 @@ fun TelaAreaAluno(
         salvamentosPendentes.clear()
     }
     var mostrarNotificacoesAluno by remember { mutableStateOf(false) }
+    val uidAlunoLogado = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+    var mostrarDialogoAlterarSenhaAluno by remember(uidAlunoLogado) {
+        mutableStateOf(
+            uidAlunoLogado.isNotBlank() &&
+                    prefsSessao.getBoolean("troca_senha_obrigatoria_$uidAlunoLogado", false)
+        )
+    }
+
     val prefsNotifAluno = remember {
         context.getSharedPreferences(
             "fitcare_notificacoes_aluno_ui",
@@ -2284,6 +2293,13 @@ fun TelaAreaAluno(
                     Text("Fechar", color = corDestaque)
                 }
             }
+        )
+    }
+    if (mostrarDialogoAlterarSenhaAluno) {
+        DialogoAlterarMinhaSenha(
+            usuarioRepository = usuarioRepository,
+            obrigatoria = true,
+            onDismiss = { mostrarDialogoAlterarSenhaAluno = false }
         )
     }
 }
