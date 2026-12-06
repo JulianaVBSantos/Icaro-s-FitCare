@@ -441,6 +441,7 @@ fun TelaAreaAluno(
     val treinoSelecionadoAluno = treinosAluno.firstOrNull { it.id == treinoSelecionadoAlunoId }
     var treinoEmExecucao by rememberSaveable(idAluno) { mutableStateOf(false) }
     val exerciciosConcluidosSessao = remember { mutableStateMapOf<Long, Boolean>() }
+    val exerciciosSubstituidosAtivos = remember { mutableStateMapOf<Long, Boolean>() }
     var exercicioEditandoCarga by remember(idAluno) { mutableStateOf<ExercicioEntity?>(null) }
     var perguntas by remember { mutableStateOf<List<PerguntaAnamneseAtribuidaEntity>>(emptyList()) }
     var respostas by remember { mutableStateOf<Map<Long, String>>(emptyMap()) }
@@ -1503,6 +1504,18 @@ fun TelaAreaAluno(
                             var videoEmReproducao by remember { mutableStateOf<Triple<String, String, String>?>(null) }
                             exerciciosDoTreino.sortedBy { it.ordem }.forEachIndexed { index, ex ->
                                 val concluido = exerciciosConcluidosSessao[ex.id] == true
+                                val subMatch = remember(ex.observacoes) {
+                                    Regex("\\[SUB:([^|\\]]+)\\|?([^\\]]*)\\]").find(ex.observacoes)
+                                }
+                                val nomeSubstituto = subMatch?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                                val videoSubstituto = subMatch?.groupValues?.getOrNull(2)?.trim().orEmpty()
+                                val usandoSubstituto = exerciciosSubstituidosAtivos[ex.id] == true && nomeSubstituto.isNotBlank()
+                                val nomeExibidoAluno = if (usandoSubstituto) nomeSubstituto else ex.nome
+                                val videoExibidoAluno = if (usandoSubstituto && videoSubstituto.isNotBlank()) videoSubstituto else ex.videoUrl
+                                val obsExibidaAluno = remember(ex.observacoes) {
+                                    ex.observacoes.replace(Regex("\\s*\\[SUB:[^\\]]+\\]"), "").trim().trimEnd('•', ' ')
+                                }
+
                                 Card(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1530,7 +1543,7 @@ fun TelaAreaAluno(
                                                     )
                                                 }
                                                 Text(
-                                                    text = "${index + 1}. ${ex.nome}",
+                                                    text = "${index + 1}. $nomeExibidoAluno",
                                                     fontSize = 15.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     color = corTextoPrincipal,
@@ -1554,26 +1567,50 @@ fun TelaAreaAluno(
                                                 fontSize = 12.sp,
                                                 color = corTextoSecundario
                                             )
-                                            if (ex.observacoes.isNotBlank()) {
+                                            if (nomeSubstituto.isNotBlank()) {
+                                                Spacer(modifier = Modifier.height(6.dp))
+                                                Surface(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable {
+                                                            exerciciosSubstituidosAtivos[ex.id] = !usandoSubstituto
+                                                        },
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = corDestaque.copy(alpha = 0.14f)
+                                                ) {
+                                                    Text(
+                                                        text = if (usandoSubstituto) {
+                                                            "⇄ Voltar para o exercício original (${ex.nome})"
+                                                        } else {
+                                                            "Deseja substituir esse exercício? → $nomeSubstituto"
+                                                        },
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = corDestaque
+                                                    )
+                                                }
+                                            }
+                                            if (obsExibidaAluno.isNotBlank()) {
                                                 Spacer(modifier = Modifier.height(4.dp))
                                                 Text(
-                                                    text = "Instruções: ${ex.observacoes}",
+                                                    text = "Instruções: $obsExibidaAluno",
                                                     fontSize = 12.sp,
                                                     color = corTextoSecundario
                                                 )
                                             }
                                         }
-                                        if (ex.videoUrl.isNotBlank()) {
-                                            val tipoVid = ex.videoTipo.ifBlank { if (ex.videoUrl.startsWith("/")) "LOCAL" else "LINK" }
+                                        if (videoExibidoAluno.isNotBlank()) {
+                                            val tipoVid = ex.videoTipo.ifBlank { if (videoExibidoAluno.startsWith("/")) "LOCAL" else "LINK" }
                                             CardPreviewVideoExercicio(
-                                                tituloExercicio = ex.nome,
-                                                videoUrl = ex.videoUrl,
+                                                tituloExercicio = nomeExibidoAluno,
+                                                videoUrl = videoExibidoAluno,
                                                 videoTipo = tipoVid,
                                                 modifier = Modifier
                                                     .width(102.dp)
                                                     .height(138.dp),
                                                 onAbrirPlayer = {
-                                                    videoEmReproducao = Triple(ex.nome, ex.videoUrl, tipoVid)
+                                                    videoEmReproducao = Triple(nomeExibidoAluno, videoExibidoAluno, tipoVid)
                                                 }
                                             )
                                         }
@@ -1594,7 +1631,7 @@ fun TelaAreaAluno(
                                         Regex("[0-9]+([.,][0-9]+)?").find(exAlvo.carga)?.value.orEmpty()
                                     )
                                 }
-                                var obsNova by remember(exAlvo) { mutableStateOf(exAlvo.observacoes) }
+                                var obsNova by remember(exAlvo) { mutableStateOf(SubstituicaoExercicio.obsParaEdicao(exAlvo.observacoes)) }
                                 AlertDialog(
                                     onDismissRequest = { exercicioEditandoCarga = null },
                                     title = { Text("Registrar carga e execução") },
@@ -1630,7 +1667,10 @@ fun TelaAreaAluno(
                                                 val cargaFormatada = if (numLimpo.isNotBlank()) "$numLimpo kg" else ""
                                                 val atualizado = exAlvo.copy(
                                                     carga = cargaFormatada,
-                                                    observacoes = obsNova.trim()
+                                                    observacoes = SubstituicaoExercicio.combinar(
+                                                        obsNova.trim(),
+                                                        SubstituicaoExercicio.tag(exAlvo.observacoes)
+                                                    ).trim()
                                                 )
                                                 treinoDao.atualizarExercicio(atualizado)
                                                 val todosAtualizados = exerciciosDoTreino.map {
@@ -1706,8 +1746,12 @@ fun TelaAreaAluno(
                                 )
                             }
                         } else {
-                            treinosAluno.forEach { treino ->
-                                Card(
+                            val treinosOrdenadosAluno = remember(treinosAluno) {
+                                treinosAluno.sortedBy { it.nome.trim().lowercase(Locale.ROOT) }
+                            }
+                            treinosOrdenadosAluno.forEach { treino ->
+
+                            Card(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(bottom = 10.dp)
@@ -3267,4 +3311,4 @@ private fun CampoRespostaAnamnese(
             }
         }
     }
-}
+}

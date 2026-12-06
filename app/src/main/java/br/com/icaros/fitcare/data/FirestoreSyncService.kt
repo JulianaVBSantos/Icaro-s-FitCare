@@ -12,6 +12,8 @@ import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -33,6 +35,9 @@ class FirestoreSyncService(
         private const val TAG = "FirestoreSyncService"
 
         private const val COLECAO_ALUNOS = "alunos"
+        // Impede duas sincronizações de treinos do aluno ao mesmo tempo (a segunda
+        // poderia apagar treinos novos por usar uma lista remota desatualizada).
+        private val mutexSyncTreinosAluno = Mutex()
         private const val TIPO_ALUNO = "ALUNO"
 
         private const val INSERT = "INSERT"
@@ -876,6 +881,7 @@ class FirestoreSyncService(
             val alunoDao = database.alunoDao()
             val alunosLocais = alunoDao.listarAlunosDoProfessorDireto(usuario.id)
             val todosTreinosLocais = treinoDao.listarTreinosDoProfessor(usuario.id).first()
+                .sortedBy { it.id }
             for (treino in todosTreinosLocais) {
                 val aluno = alunosLocais.firstOrNull { it.id == treino.alunoId } ?: continue
                 val alunoFbId = aluno.firebaseId?.takeIf { it.isNotBlank() } ?: continue
@@ -1062,6 +1068,39 @@ class FirestoreSyncService(
         }
     }
 
+    /**
+     * Exclui do Firestore somente o documento do treino informado (treino_{id}).
+     * Documentos antigos fora do padrão "treino_{id}" com mesmo nome/data só são removidos
+     * se não pertencerem a nenhum treino local existente do aluno; assim, ao reatribuir um
+     * programa com o mesmo nome e data, o treino NOVO nunca é apagado junto com o antigo.
+     */
+    suspend fun excluirTreinoRemotoPorId(treino: TreinoEntity) {
+        val aluno = database.alunoDao().buscarPorIdDireto(treino.alunoId) ?: return
+        val alunoFbId = aluno.firebaseId?.takeIf { it.isNotBlank() } ?: return
+        val colecaoTreinos = FirebaseFirestore.getInstance()
+            .collection("alunos")
+            .document(alunoFbId)
+            .collection("treinos")
+        val idDocAntigo = "treino_${treino.id}"
+        colecaoTreinos.document(idDocAntigo).delete().await()
+
+        val idsDocsVivos = database.treinoDao().listarTreinosDoAluno(treino.alunoId).first()
+            .filter { it.id != treino.id }
+            .map { "treino_${it.id}" }
+            .toSet()
+        val snap = colecaoTreinos.get().await()
+        for (doc in snap.documents) {
+            if (doc.id == idDocAntigo || doc.id in idsDocsVivos || doc.id.startsWith("treino_")) continue
+            val nomeDoc = doc.getString("nome").orEmpty().trim()
+            val inicioDoc = doc.getString("dataInicio").orEmpty().trim()
+            if (nomeDoc.equals(treino.nome.trim(), ignoreCase = true) &&
+                inicioDoc == treino.dataInicio.trim()
+            ) {
+                doc.reference.delete().await()
+            }
+        }
+    }
+
     suspend fun sincronizarEventosAlunosProfessor(context: android.content.Context): Boolean {
         val firebaseUser = firebaseAuth.currentUser ?: return false
         val uid = firebaseUser.uid
@@ -1114,7 +1153,10 @@ class FirestoreSyncService(
         }
     }
 
-    suspend fun sincronizarTreinosDoAluno(): Boolean {
+    suspend fun sincronizarTreinosDoAluno(): Boolean =
+        mutexSyncTreinosAluno.withLock { executarSincronizacaoTreinosDoAluno() }
+
+    private suspend fun executarSincronizacaoTreinosDoAluno(): Boolean {
         val firebaseUser = firebaseAuth.currentUser ?: return false
         val uid = firebaseUser.uid
         return try {
@@ -1130,16 +1172,22 @@ class FirestoreSyncService(
                 .get()
                 .await()
             val treinosLocais = treinoDao.listarTreinosDoAluno(alunoId).first()
+            val chavesRemotasAtivas = mutableSetOf<String>()
+
+            // chave de comparação
             for (docTreino in treinosRemotos.documents) {
                 val nomeRemoto = docTreino.getString("nome") ?: continue
                 val inicioRemoto = docTreino.getString("dataInicio") ?: ""
                 val fimRemoto = docTreino.getString("dataFim") ?: ""
                 val descRemota = docTreino.getString("descricao") ?: ""
                 val obsRemota = docTreino.getString("observacoes") ?: ""
+                val chaveUnica = "${docTreino.id}|${nomeRemoto.trim()}|${inicioRemoto.trim()}"
+                chavesRemotasAtivas.add("${nomeRemoto.trim()}|${inicioRemoto.trim()}")
+
                 val exBruto = docTreino.get("exercicios")
                 val exList = if (exBruto is List<Any?>) exBruto else emptyList<Any?>()
                 val existente = treinosLocais.firstOrNull {
-                    it.nome == nomeRemoto && it.dataInicio == inicioRemoto
+                    it.nome.trim() == nomeRemoto.trim() && it.dataInicio.trim() == inicioRemoto.trim()
                 }
                 val treinoLocalId = if (existente == null) {
                     treinoDao.inserirTreino(
@@ -1153,22 +1201,28 @@ class FirestoreSyncService(
                         )
                     )
                 } else {
+                    if (existente.descricao != descRemota || existente.dataFim != fimRemoto || existente.observacoes != obsRemota) {
+                        treinoDao.atualizarTreino(
+                            existente.copy(
+                                descricao = descRemota,
+                                dataFim = fimRemoto,
+                                observacoes = obsRemota
+                            )
+                        )
+                    }
                     existente.id
                 }
                 val exLocaisAtuais =
                     treinoDao.listarExerciciosDoAluno(treinoLocalId, alunoId).first()
-                val precisaAtualizarExercicios = exList.isNotEmpty() && (
-                        exLocaisAtuais.size != exList.size ||
-                                exList.indices.any { idx ->
-                                    val mapa = exList[idx] as? Map<*, *> ?: return@any true
-                                    val local = exLocaisAtuais[idx]
-                                    (mapa["nome"] as? String ?: "") != local.nome ||
-                                            (mapa["series"] as? String ?: "") != local.series ||
-                                            (mapa["repeticoes"] as? String
-                                                ?: "") != local.repeticoes ||
-                                            (mapa["videoUrl"] as? String ?: "") != local.videoUrl
-                                }
-                        )
+                val precisaAtualizarExercicios = exLocaisAtuais.size != exList.size ||
+                        exList.indices.any { idx ->
+                            val mapa = exList[idx] as? Map<*, *> ?: return@any true
+                            val local = exLocaisAtuais[idx]
+                            (mapa["nome"] as? String ?: "") != local.nome ||
+                                    (mapa["series"] as? String ?: "") != local.series ||
+                                    (mapa["repeticoes"] as? String ?: "") != local.repeticoes ||
+                                    (mapa["videoUrl"] as? String ?: "") != local.videoUrl
+                        }
                 if (precisaAtualizarExercicios) {
                     treinoDao.excluirExerciciosDoTreino(treinoLocalId)
                     exList.forEachIndexed { idx, item ->
@@ -1190,6 +1244,17 @@ class FirestoreSyncService(
                     }
                 }
             }
+
+            // Remove do banco local do aluno qualquer treino apagado no Firestore ou duplicado
+            val vistosLocais = mutableSetOf<String>()
+            for (local in treinoDao.listarTreinosDoAluno(alunoId).first()) {
+                val chaveLocal = "${local.nome.trim()}|${local.dataInicio.trim()}"
+                if (chaveLocal !in chavesRemotasAtivas || !vistosLocais.add(chaveLocal)) {
+                    treinoDao.excluirExerciciosDoTreino(local.id)
+                    treinoDao.excluirTreino(local)
+                }
+            }
+
             true
         } catch (e: CancellationException) {
             throw e
@@ -1811,18 +1876,24 @@ class FirestoreSyncService(
         alunoFirebaseId: String
     ): ListenerRegistration? {
         if (alunoFirebaseId.isBlank()) return null
-        var ultimoSyncAnamMs = 0L
-        var ultimoSyncTreinoMs = 0L
+
+        // Debounce "à direita": cada alteração recebida reinicia a contagem e a
+        // sincronização roda uma única vez, depois que as alterações pararem de chegar.
+        // Antes, qualquer evento em até 15 s do anterior era DESCARTADO, e por isso
+        // só a primeira ficha de um programa (ou uma das anamneses) chegava ao aluno.
+        // Os callbacks do Firestore rodam na thread principal, então as variáveis
+        // abaixo não precisam de sincronização.
+        var jobAnamneses: Job? = null
+        var jobTreinos: Job? = null
 
         val regAnamneses = firestore.collection(COLECAO_ALUNOS)
             .document(alunoFirebaseId)
             .collection("anamneses_atribuidas")
             .addSnapshotListener { snapshots, err ->
                 if (err != null || snapshots == null || snapshots.metadata.hasPendingWrites()) return@addSnapshotListener
-                val agora = System.currentTimeMillis()
-                if (agora - ultimoSyncAnamMs < 15_000L) return@addSnapshotListener
-                ultimoSyncAnamMs = agora
-                scope.launch(Dispatchers.IO) {
+                jobAnamneses?.cancel()
+                jobAnamneses = scope.launch(Dispatchers.IO) {
+                    delay(3_000L)
                     sincronizarAnamnesesAtribuidasDoAluno()
                 }
             }
@@ -1831,16 +1902,17 @@ class FirestoreSyncService(
             .collection("treinos")
             .addSnapshotListener { snapshots, err ->
                 if (err != null || snapshots == null || snapshots.metadata.hasPendingWrites()) return@addSnapshotListener
-                val agora = System.currentTimeMillis()
-                if (agora - ultimoSyncTreinoMs < 15_000L) return@addSnapshotListener
-                ultimoSyncTreinoMs = agora
-                scope.launch(Dispatchers.IO) {
+                jobTreinos?.cancel()
+                jobTreinos = scope.launch(Dispatchers.IO) {
+                    delay(3_000L)
                     sincronizarTreinosDoAluno()
                 }
             }
         return ListenerRegistration {
             regAnamneses.remove()
             regTreinos.remove()
+            jobAnamneses?.cancel()
+            jobTreinos?.cancel()
         }
     }
 }
