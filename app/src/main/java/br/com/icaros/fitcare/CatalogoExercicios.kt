@@ -1,5 +1,6 @@
 package br.com.icaros.fitcare
 
+import kotlinx.coroutines.launch
 import android.content.Context
 import android.net.Uri
 import androidx.compose.foundation.clickable
@@ -85,7 +86,18 @@ object CatalogoExerciciosStorage {
         if (chave.isBlank()) return
         val prefsVideos =
             context.getSharedPreferences("fitcare_catalogo_videos_prof", Context.MODE_PRIVATE)
-        prefsVideos.edit().putString(chave, videoUrl.trim()).apply()
+        if (videoUrl.isBlank()) {
+            prefsVideos.edit().remove(chave).apply()
+        } else {
+            prefsVideos.edit().putString(chave, videoUrl.trim()).apply()
+        }
+        dispararSyncCatalogoBackground(context)
+    }
+
+    suspend fun sincronizarCatalogoComFirestore(context: Context): Boolean {
+        val db = br.com.icaros.fitcare.data.FitCareDatabase.getDatabase(context)
+        return br.com.icaros.fitcare.data.FirestoreSyncService(db.usuarioDao(), db)
+            .sincronizarCatalogoExercicios(context)
     }
 
     val GRUPOS_MUSCULARES_DISPONIVEIS = listOf(
@@ -820,6 +832,7 @@ object CatalogoExerciciosStorage {
             .putString("personalizados", JSONArray(atuais.toList()).toString())
             .putString("ocultos", JSONArray(ocultos.toList()).toString())
             .apply()
+        dispararSyncCatalogoBackground(context)
     }
 
     fun excluirExercicio(context: Context, nomeExercicio: String) {
@@ -852,6 +865,11 @@ object CatalogoExerciciosStorage {
             .putString("personalizados", JSONArray(personalizados.toList()).toString())
             .putString("ocultos", JSONArray(ocultos.toList()).toString())
             .apply()
+        context.getSharedPreferences("fitcare_catalogo_videos_prof", Context.MODE_PRIVATE)
+            .edit().remove(limpo.lowercase()).apply()
+        context.getSharedPreferences("fitcare_catalogo_categorias_prof", Context.MODE_PRIVATE)
+            .edit().remove(limpo.lowercase()).apply()
+        dispararSyncCatalogoBackground(context)
     }
 }
 
@@ -1099,6 +1117,17 @@ fun TelaGerenciarExercicios(
     var novoNomeExercicio by remember { mutableStateOf("") }
     var mostrarDialogoNovoExercicio by remember { mutableStateOf(false) }
     var videoEmReproducao by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                val db = br.com.icaros.fitcare.data.FitCareDatabase.getDatabase(context)
+                br.com.icaros.fitcare.data.FirestoreSyncService(db.usuarioDao(), db)
+                    .sincronizarCatalogoExercicios(context)
+            }
+        }
+        listaCatalogo = CatalogoExerciciosStorage.listarTodosItens(context)
+    }
 
     val seletorVideoCatalogo = androidx.activity.compose.rememberLauncherForActivityResult(
         contract = androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
@@ -1561,5 +1590,16 @@ fun TelaGerenciarExercicios(
                 }
             }
         )
+    }
+}
+
+private fun dispararSyncCatalogoBackground(context: Context) {
+    val appCtx = context.applicationContext
+    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+        runCatching {
+            val db = br.com.icaros.fitcare.data.FitCareDatabase.getDatabase(appCtx)
+            br.com.icaros.fitcare.data.FirestoreSyncService(db.usuarioDao(), db)
+                .sincronizarCatalogoExercicios(appCtx)
+        }
     }
 }

@@ -1,4 +1,3 @@
-
 package br.com.icaros.fitcare.data
 
 import android.content.Context
@@ -13,6 +12,8 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import br.com.icaros.fitcare.BibliotecaProgramasStorage
+import br.com.icaros.fitcare.CatalogoExerciciosStorage
 import com.google.firebase.auth.FirebaseAuth
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
@@ -75,7 +76,12 @@ class AlunoSyncWorker(
                         return Result.retry()
                     }
 
+                    // LOTE 2: Sincronização completa de catálogo, biblioteca, treinos e eventos do calendário
+                    CatalogoExerciciosStorage.sincronizarCatalogoComFirestore(applicationContext)
+                    BibliotecaProgramasStorage.sincronizarBibliotecaComFirestore(applicationContext)
                     syncService.sincronizarTreinos()
+                    syncService.sincronizarEventosAlunosProfessor(applicationContext)
+                    syncService.sincronizarNotificacoesLidasProfessor(applicationContext)
                 }
 
                 "ALUNO" -> {
@@ -136,7 +142,7 @@ class AlunoSyncWorker(
             WorkManager.getInstance(context.applicationContext)
                 .enqueueUniqueWork(
                     WORK_NAME,
-                    ExistingWorkPolicy.KEEP,
+                    ExistingWorkPolicy.REPLACE,
                     requisicao
                 )
 

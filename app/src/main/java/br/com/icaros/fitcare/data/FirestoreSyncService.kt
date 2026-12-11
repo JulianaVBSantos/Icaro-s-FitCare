@@ -1,7 +1,10 @@
 package br.com.icaros.fitcare.data
 
+import android.content.Context
 import android.util.Log
 import androidx.room.withTransaction
+import br.com.icaros.fitcare.BibliotecaProgramasStorage
+import br.com.icaros.fitcare.CatalogoExerciciosStorage
 import br.com.icaros.fitcare.EventoAluno
 import br.com.icaros.fitcare.EventoAlunoStorage
 import com.google.firebase.auth.FirebaseAuth
@@ -21,8 +24,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
 
-// Impede duas sincronizações do aluno ao mesmo tempo (listener em tempo real, worker e tela).
 private val mutexSincronizacaoAluno = Mutex()
+private val mutexSincronizacaoProfessor = Mutex()
 
 class FirestoreSyncService(
     private val usuarioDao: UsuarioDao,
@@ -35,8 +38,6 @@ class FirestoreSyncService(
         private const val TAG = "FirestoreSyncService"
 
         private const val COLECAO_ALUNOS = "alunos"
-        // Impede duas sincronizações de treinos do aluno ao mesmo tempo (a segunda
-        // poderia apagar treinos novos por usar uma lista remota desatualizada).
         private val mutexSyncTreinosAluno = Mutex()
         private const val TIPO_ALUNO = "ALUNO"
 
@@ -64,6 +65,48 @@ class FirestoreSyncService(
     fun obterUidAutenticado(): String? = firebaseAuth.currentUser?.uid
 
     fun obterFirestoreAutenticado(): FirebaseFirestore = firestore
+
+    suspend fun sincronizarNotificacoesLidasProfessor(context: Context): Boolean {
+        val uid = firebaseAuth.currentUser?.uid ?: return false
+        return try {
+            val prefs = context.getSharedPreferences("fitcare_notificacoes", Context.MODE_PRIVATE)
+            val locais = prefs.getStringSet("notificacoes_lidas_ids", emptySet())
+                ?.toSet()
+                ?: emptySet()
+
+            val docRef = firestore.collection("usuarios").document(uid)
+            val snap = docRef.get().await()
+
+            @Suppress("UNCHECKED_CAST")
+            val remotas = (snap.get("notificacoesLidasIds") as? List<String>)
+                ?.toSet()
+                ?: emptySet()
+
+            val combinadas = locais + remotas
+
+            if (combinadas != locais) {
+                prefs.edit()
+                    .putStringSet("notificacoes_lidas_ids", combinadas)
+                    .apply()
+            }
+
+            if (combinadas != remotas && combinadas.isNotEmpty()) {
+                docRef.set(
+                    mapOf(
+                        "notificacoesLidasIds" to combinadas.toList(),
+                        "notificacoesUpdatedAt" to System.currentTimeMillis()
+                    ),
+                    SetOptions.merge()
+                ).await()
+            }
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Erro ao sincronizar notificações lidas do professor.", e)
+            false
+        }
+    }
 
     suspend fun sincronizarAlunos(): Boolean {
         val firebaseUser = firebaseAuth.currentUser ?: return false
@@ -162,7 +205,7 @@ class FirestoreSyncService(
                     Log.e(TAG, "Falha na operação ${operacao.id}.", e)
                     try {
                         syncDao.registrarFalha(operacao.id, e.message ?: e.javaClass.simpleName)
-                    } catch (exIgnorada: Exception) {
+                    } catch (_: Exception) {
                     }
                 }
             }
@@ -273,7 +316,7 @@ class FirestoreSyncService(
                         )
                         try {
                             alunoDao.inserir(novoAluno)
-                        } catch (e: Exception) {
+                        } catch (_: Exception) {
                             val orfao = emailRemoto.takeIf { it.isNotBlank() }
                                 ?.let { alunoDao.buscarPorEmail(it) }
                             if (orfao != null) {
@@ -287,13 +330,16 @@ class FirestoreSyncService(
                     Log.e(TAG, "Erro ao processar aluno remoto ${documento.id}", e)
                 }
             }
-            val alunosLocais = alunoDao.listarAlunosDoProfessorDireto(professorLocalId)
-            for (local in alunosLocais) {
-                val fbId = local.firebaseId
-                if (!fbId.isNullOrBlank() && fbId !in firebaseIdsRemotos) {
-                    val pendentes = syncDao.buscarPorRegistro(TIPO_ALUNO, local.id)
-                    if (pendentes.isEmpty()) {
-                        alunoDao.excluir(local)
+// Só remove localmente se o servidor retornou dados válidos e o aluno não existe mais lá
+            if (firebaseIdsRemotos.isNotEmpty()) {
+                val alunosLocais = alunoDao.listarAlunosDoProfessorDireto(professorLocalId)
+                for (local in alunosLocais) {
+                    val fbId = local.firebaseId
+                    if (!fbId.isNullOrBlank() && fbId !in firebaseIdsRemotos) {
+                        val pendentes = syncDao.buscarPorRegistro(TIPO_ALUNO, local.id)
+                        if (pendentes.isEmpty()) {
+                            alunoDao.excluir(local)
+                        }
                     }
                 }
             }
@@ -357,30 +403,26 @@ class FirestoreSyncService(
                             Log.e(TAG, "Erro ao importar atribuição ${documento.id}.", e)
                         }
                     }
-                    // Atualiza Objetivo, Condições e Restrições do aluno a partir da última anamnese respondida
                     val todasAtribAluno =
                         anamneseDao.listarTodasParaSincronizacaoDoProfessor(usuario.id)
                             .filter { it.alunoId == alunoLocal.id && !it.excluida && it.status == "RESPONDIDA" }
                             .sortedByDescending { it.updatedAtMillis }
-
                     val maisRecente = todasAtribAluno.firstOrNull()
                     if (maisRecente != null) {
                         val pergsRecente = perguntaDao.listarParaSincronizacao(maisRecente.id)
                         val respsRecente = database.respostaAnamneseDao()
                             .buscarTodasPorAnamneseDoAluno(maisRecente.id, alunoLocal.id)
                             .associate { it.perguntaAtribuidaId to it.resposta }
-
                         var objAtualizado = alunoLocal.objetivo
                         val condsNovas = linkedSetOf<String>()
                         val restsNovas = linkedSetOf<String>()
+
                         var leuCond = false
                         var leuRest = false
-
                         for (p in pergsRecente) {
                             val txt = p.texto.trim().lowercase(java.util.Locale.ROOT)
                             val resp = respsRecente[p.id]?.trim().orEmpty()
                             if (resp.isBlank()) continue
-
                             if (txt.contains("principal objetivo")) {
                                 objAtualizado = resp.removePrefix("Outro:").trim()
                             } else if (txt.startsWith("condições de saúde") || txt.startsWith("condicoes de saude")) {
@@ -399,7 +441,9 @@ class FirestoreSyncService(
                                                     "Outro",
                                                     ignoreCase = true
                                                 )
-                                            ) condsNovas.add(item)
+                                            ) {
+                                                condsNovas.add(item)
+                                            }
                                         }
                                     } else {
                                         condsNovas.add(resp)
@@ -421,7 +465,9 @@ class FirestoreSyncService(
                                                     "Outro",
                                                     ignoreCase = true
                                                 )
-                                            ) restsNovas.add(item)
+                                            ) {
+                                                restsNovas.add(item)
+                                            }
                                         }
                                     } else {
                                         restsNovas.add(resp)
@@ -429,12 +475,10 @@ class FirestoreSyncService(
                                 }
                             }
                         }
-
                         val condFinal =
                             if (leuCond) condsNovas.joinToString(", ") else alunoLocal.condicoes
                         val restFinal =
                             if (leuRest) restsNovas.joinToString(", ") else alunoLocal.restricoes
-
                         val alunoAtualizado = alunoLocal.copy(
                             objetivo = objAtualizado.ifBlank { alunoLocal.objetivo },
                             condicoes = condFinal,
@@ -454,7 +498,6 @@ class FirestoreSyncService(
                                 )
                                 .await()
                         }
-
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -480,7 +523,7 @@ class FirestoreSyncService(
                                     .document(fbId)
                                     .delete()
                                     .await()
-                            } catch (exIgnorada: Exception) {
+                            } catch (_: Exception) {
                             }
                         }
                         continue
@@ -533,7 +576,6 @@ class FirestoreSyncService(
                         }
                         val batch = firestore.batch()
                         batch.set(documentoAnamnese, dados, SetOptions.merge())
-
                         val perguntas = perguntaDao.listarParaSincronizacao(anamnese.id)
                         val perguntasRemotasSnap =
                             documentoAnamnese.collection("perguntas").get().await()
@@ -634,9 +676,6 @@ class FirestoreSyncService(
             false
         }
     }
-
-
-
 
     suspend fun sincronizarModelosAnamnese(): Boolean {
         val firebaseUser = firebaseAuth.currentUser ?: return false
@@ -882,6 +921,7 @@ class FirestoreSyncService(
             val alunosLocais = alunoDao.listarAlunosDoProfessorDireto(usuario.id)
             val todosTreinosLocais = treinoDao.listarTreinosDoProfessor(usuario.id).first()
                 .sortedBy { it.id }
+// 1. Envia treinos locais criados/alterados pelo professor para o Firestore
             for (treino in todosTreinosLocais) {
                 val aluno = alunosLocais.firstOrNull { it.id == treino.alunoId } ?: continue
                 val alunoFbId = aluno.firebaseId?.takeIf { it.isNotBlank() } ?: continue
@@ -914,6 +954,7 @@ class FirestoreSyncService(
                 val exRemotosBruto = remoto.get("exercicios")
                 val exRemotosLista = if (exRemotosBruto is List<Any?>) exRemotosBruto else null
                 val alunoUpdatedMillis = remoto.getLong("alunoUpdatedAtMillis") ?: 0L
+// Se o aluno atualizou carga/observação remotamente, puxa primeiro para o banco local
                 if (remoto.exists() && alunoUpdatedMillis > 0L && exRemotosLista != null && exRemotosLista.size == exercicios.size) {
                     exRemotosLista.forEachIndexed { idx, item ->
                         val mapa = item as? Map<String, Any?> ?: return@forEachIndexed
@@ -939,9 +980,10 @@ class FirestoreSyncService(
                                     (m["repeticoes"] as? String) != ex.repeticoes ||
                                     (m["carga"] as? String) != ex.carga ||
                                     (m["observacoes"] as? String) != ex.observacoes ||
+                                    ((m["ordem"] as? Number)?.toInt() ?: i) != ex.ordem ||
+                                    (m["videoTipo"] as? String) != ex.videoTipo ||
                                     (m["videoUrl"] as? String) != (if (ex.videoTipo == "LINK") ex.videoUrl else "")
                         }
-
                 if (!remoto.exists() ||
                     nomeRemoto != treino.nome ||
                     inicioRemoto != treino.dataInicio ||
@@ -959,11 +1001,13 @@ class FirestoreSyncService(
                         "dataInicio" to treino.dataInicio,
                         "dataFim" to treino.dataFim,
                         "observacoes" to treino.observacoes,
-                        "exercicios" to listaExerciciosMap
+                        "exercicios" to listaExerciciosMap,
+                        "professorUpdatedAtMillis" to System.currentTimeMillis()
                     )
                     docRef.set(dadosTreino, SetOptions.merge()).await()
                 }
             }
+// 2. Baixa treinos do Firestore (ex: após reinstalação ou alteração em outro aparelho do professor)
             val alunosRemotos = firestore.collection(COLECAO_ALUNOS)
                 .whereEqualTo("professorUid", uid)
                 .get()
@@ -983,10 +1027,12 @@ class FirestoreSyncService(
                     val fimRemoto = docTreino.getString("dataFim") ?: ""
                     val descRemota = docTreino.getString("descricao") ?: ""
                     val obsRemota = docTreino.getString("observacoes") ?: ""
+                    val localTreinoIdDoc = docTreino.getLong("localTreinoId") ?: 0L
                     val exBruto = docTreino.get("exercicios")
                     val exList = if (exBruto is List<Any?>) exBruto else emptyList<Any?>()
                     val treinoLocalExistente = treinosAtuaisAluno.firstOrNull {
-                        it.nome == nomeRemoto && it.dataInicio == inicioRemoto
+                        (localTreinoIdDoc > 0L && it.id == localTreinoIdDoc) ||
+                                (it.nome.trim() == nomeRemoto.trim() && it.dataInicio.trim() == inicioRemoto.trim())
                     }
                     if (treinoLocalExistente == null) {
                         val novoTreinoId = treinoDao.inserirTreino(
@@ -1055,7 +1101,6 @@ class FirestoreSyncService(
             .collection("alunos")
             .document(alunoFbId)
             .collection("treinos")
-
         val snap = colecaoTreinos.get().await()
         for (doc in snap.documents) {
             val nomeDoc = doc.getString("nome").orEmpty().trim()
@@ -1068,12 +1113,6 @@ class FirestoreSyncService(
         }
     }
 
-    /**
-     * Exclui do Firestore somente o documento do treino informado (treino_{id}).
-     * Documentos antigos fora do padrão "treino_{id}" com mesmo nome/data só são removidos
-     * se não pertencerem a nenhum treino local existente do aluno; assim, ao reatribuir um
-     * programa com o mesmo nome e data, o treino NOVO nunca é apagado junto com o antigo.
-     */
     suspend fun excluirTreinoRemotoPorId(treino: TreinoEntity) {
         val aluno = database.alunoDao().buscarPorIdDireto(treino.alunoId) ?: return
         val alunoFbId = aluno.firebaseId?.takeIf { it.isNotBlank() } ?: return
@@ -1100,6 +1139,160 @@ class FirestoreSyncService(
             }
         }
     }
+
+    suspend fun sincronizarCatalogoComFirestore(context: android.content.Context): Boolean =
+        sincronizarCatalogoExercicios(context)
+
+    /**
+     * Sincroniza exercícios personalizados, categorias customizadas e links de vídeos
+     * do catálogo do professor sem nunca sobrescrever dados locais com coleções vazias.
+     */
+    suspend fun sincronizarCatalogoExercicios(context: android.content.Context): Boolean {
+        val firebaseUser = firebaseAuth.currentUser ?: return false
+        val uid = firebaseUser.uid
+
+        return try {
+            val usuario = usuarioDao.buscarPorFirebaseUid(uid) ?: return false
+            if (!usuario.ativo || usuario.perfil != PERFIL_PROFESSOR) return false
+
+            val docRef = firestore.collection("usuarios")
+                .document(uid)
+                .collection("catalogo_exercicios")
+                .document("config")
+
+            val prefsCat = context.getSharedPreferences(
+                "fitcare_catalogo_exercicios",
+                android.content.Context.MODE_PRIVATE
+            )
+            val prefsCategorias = context.getSharedPreferences(
+                "fitcare_catalogo_categorias_prof",
+                android.content.Context.MODE_PRIVATE
+            )
+            val prefsVideos = context.getSharedPreferences(
+                "fitcare_catalogo_videos_prof",
+                android.content.Context.MODE_PRIVATE
+            )
+
+            val personalizadosLocais = runCatching {
+                val arr = org.json.JSONArray(prefsCat.getString("personalizados", "[]") ?: "[]")
+                (0 until arr.length()).mapNotNull {
+                    arr.optString(it).takeIf { s -> s.isNotBlank() }
+                }.toMutableSet()
+            }.getOrDefault(mutableSetOf())
+
+            val ocultosLocais = runCatching {
+                val arr = org.json.JSONArray(prefsCat.getString("ocultos", "[]") ?: "[]")
+                (0 until arr.length()).mapNotNull {
+                    arr.optString(it).takeIf { s -> s.isNotBlank() }
+                }.toMutableSet()
+            }.getOrDefault(mutableSetOf())
+
+            val categoriasLocais = prefsCategorias.all
+                .mapNotNull { (k, v) -> (v as? String)?.let { k to it } }
+                .toMap()
+                .toMutableMap()
+
+            val videosLocais = prefsVideos.all
+                .mapNotNull { (k, v) ->
+                    (v as? String)?.takeIf { !it.startsWith("/") }?.let { k to it }
+                }
+                .toMap()
+                .toMutableMap()
+
+            val snap = docRef.get().await()
+            if (snap.exists()) {
+                val persRemotos =
+                    (snap.get("personalizados") as? List<*>)?.mapNotNull { it as? String }
+                        ?: emptyList()
+                val ocultosRemotos =
+                    (snap.get("ocultos") as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+                val catRemotas = (snap.get("categorias") as? Map<*, *>)
+                    ?.mapNotNull { (k, v) -> if (k is String && v is String) k to v else null }
+                    ?.toMap() ?: emptyMap()
+                val vidRemotos = (snap.get("videos") as? Map<*, *>)
+                    ?.mapNotNull { (k, v) -> if (k is String && v is String && v.isNotBlank()) k to v else null }
+                    ?.toMap() ?: emptyMap()
+
+                // Mescla segura: nunca apaga cadastros locais se o remoto vier vazio
+                personalizadosLocais.addAll(persRemotos)
+                ocultosLocais.addAll(ocultosRemotos)
+                ocultosLocais.removeAll { o ->
+                    personalizadosLocais.any {
+                        it.equals(
+                            o,
+                            ignoreCase = true
+                        )
+                    }
+                }
+
+                for ((k, v) in catRemotas) {
+                    if (!categoriasLocais.containsKey(k) && v.isNotBlank()) {
+                        categoriasLocais[k] = v
+                    }
+                }
+                for ((k, v) in vidRemotos) {
+                    if (videosLocais[k].isNullOrBlank() && v.isNotBlank()) {
+                        videosLocais[k] = v
+                    }
+                }
+
+                prefsCat.edit()
+                    .putString(
+                        "personalizados",
+                        org.json.JSONArray(personalizadosLocais.toList()).toString()
+                    )
+                    .putString("ocultos", org.json.JSONArray(ocultosLocais.toList()).toString())
+                    .apply()
+
+                prefsCategorias.edit().apply {
+                    categoriasLocais.forEach { (k, v) -> putString(k, v) }
+                    apply()
+                }
+                prefsVideos.edit().apply {
+                    videosLocais.forEach { (k, v) -> putString(k, v) }
+                    apply()
+                }
+            }
+
+            val payload = hashMapOf<String, Any>(
+                "personalizados" to personalizadosLocais.toList(),
+                "ocultos" to ocultosLocais.toList(),
+                "categorias" to categoriasLocais,
+                "videos" to videosLocais,
+                "updatedAtMillis" to System.currentTimeMillis()
+            )
+            docRef.set(payload, SetOptions.merge()).await()
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Erro ao sincronizar catálogo de exercícios.", e)
+            false
+        }
+    }
+
+    /**
+     * Executa a sincronização completa do professor (Alunos, Catálogo, Biblioteca, Modelos, Anamneses, Treinos, Eventos e Notificações).
+     */
+    suspend fun sincronizarTudoProfessor(context: android.content.Context): Boolean =
+        mutexSincronizacaoProfessor.withLock {
+            val r1 = sincronizarAlunos()
+            val r2 = sincronizarLeituraAlunos()
+            val r3 = sincronizarCatalogoExercicios(context)
+            val r4 = runCatching {
+                br.com.icaros.fitcare.BibliotecaProgramasStorage.sincronizarBibliotecaComFirestore(
+                    context
+                )
+                true
+            }.getOrDefault(false)
+            val r5 = sincronizarModelosAnamnese()
+            val r6 = sincronizarAnamnesesAtribuidas()
+            val r7 = sincronizarTreinos()
+            val r8 = sincronizarEventosAlunosProfessor(context)
+            val r9 = sincronizarNotificacoesLidasProfessor(context)
+            r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9
+        }
+
 
     suspend fun sincronizarEventosAlunosProfessor(context: android.content.Context): Boolean {
         val firebaseUser = firebaseAuth.currentUser ?: return false
@@ -1153,6 +1346,48 @@ class FirestoreSyncService(
         }
     }
 
+    /**
+     * Monitora em tempo real os eventos enviados pelos alunos (treinos concluídos e relatos de dor)
+     * para refletir imediatamente no calendário e nos indicadores do professor.
+     */
+    fun iniciarMonitoramentoEventosProfessor(
+        scope: CoroutineScope,
+        context: android.content.Context,
+        professorUid: String,
+        onNovoEventoRecebido: () -> Unit
+    ): ListenerRegistration? {
+        if (professorUid.isBlank()) return null
+        val regs = mutableListOf<ListenerRegistration>()
+        var jobDebounce: Job? = null
+
+        val regAlunos = firestore.collection(COLECAO_ALUNOS)
+            .whereEqualTo("professorUid", professorUid)
+            .addSnapshotListener { snapAlunos, err ->
+                if (err != null || snapAlunos == null) return@addSnapshotListener
+                for (docAl in snapAlunos.documents) {
+                    val regEv = docAl.reference.collection("eventos_aluno")
+                        .addSnapshotListener { snapEv, errEv ->
+                            if (errEv != null || snapEv == null || snapEv.metadata.hasPendingWrites()) return@addSnapshotListener
+                            jobDebounce?.cancel()
+                            jobDebounce = scope.launch(Dispatchers.IO) {
+                                delay(800L)
+                                if (sincronizarEventosAlunosProfessor(context)) {
+                                    kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                        onNovoEventoRecebido()
+                                    }
+                                }
+                            }
+                        }
+                    regs.add(regEv)
+                }
+            }
+        regs.add(regAlunos)
+        return ListenerRegistration {
+            regs.forEach { runCatching { it.remove() } }
+            jobDebounce?.cancel()
+        }
+    }
+
     suspend fun sincronizarTreinosDoAluno(): Boolean =
         mutexSyncTreinosAluno.withLock { executarSincronizacaoTreinosDoAluno() }
 
@@ -1173,17 +1408,13 @@ class FirestoreSyncService(
                 .await()
             val treinosLocais = treinoDao.listarTreinosDoAluno(alunoId).first()
             val chavesRemotasAtivas = mutableSetOf<String>()
-
-            // chave de comparação
             for (docTreino in treinosRemotos.documents) {
                 val nomeRemoto = docTreino.getString("nome") ?: continue
                 val inicioRemoto = docTreino.getString("dataInicio") ?: ""
                 val fimRemoto = docTreino.getString("dataFim") ?: ""
                 val descRemota = docTreino.getString("descricao") ?: ""
                 val obsRemota = docTreino.getString("observacoes") ?: ""
-                val chaveUnica = "${docTreino.id}|${nomeRemoto.trim()}|${inicioRemoto.trim()}"
                 chavesRemotasAtivas.add("${nomeRemoto.trim()}|${inicioRemoto.trim()}")
-
                 val exBruto = docTreino.get("exercicios")
                 val exList = if (exBruto is List<Any?>) exBruto else emptyList<Any?>()
                 val existente = treinosLocais.firstOrNull {
@@ -1221,6 +1452,7 @@ class FirestoreSyncService(
                             (mapa["nome"] as? String ?: "") != local.nome ||
                                     (mapa["series"] as? String ?: "") != local.series ||
                                     (mapa["repeticoes"] as? String ?: "") != local.repeticoes ||
+                                    (mapa["observacoes"] as? String ?: "") != local.observacoes ||
                                     (mapa["videoUrl"] as? String ?: "") != local.videoUrl
                         }
                 if (precisaAtualizarExercicios) {
@@ -1244,8 +1476,7 @@ class FirestoreSyncService(
                     }
                 }
             }
-
-            // Remove do banco local do aluno qualquer treino apagado no Firestore ou duplicado
+// Só limpa obsoletos se o servidor retornou documentos ou se realmente não há mais treinos lá (sem erro de rede)
             val vistosLocais = mutableSetOf<String>()
             for (local in treinoDao.listarTreinosDoAluno(alunoId).first()) {
                 val chaveLocal = "${local.nome.trim()}|${local.dataInicio.trim()}"
@@ -1254,7 +1485,6 @@ class FirestoreSyncService(
                     treinoDao.excluirTreino(local)
                 }
             }
-
             true
         } catch (e: CancellationException) {
             throw e
@@ -1307,10 +1537,6 @@ class FirestoreSyncService(
         }
     }
 
-    // Garante que a anamnese padrão do primeiro acesso exista e esteja COMPLETA.
-    // É idempotente: nunca regrava documentos que já existem (as regras não deixam o
-    // aluno alterar perguntas nem campos de controle da anamnese) e cria só o que falta,
-    // tudo em um único lote, para nunca ficar pela metade.
     private suspend fun garantirAnamnesePadraoPrimeiroAcesso(
         alunoFirebaseId: String,
         professorUid: String,
@@ -1324,20 +1550,15 @@ class FirestoreSyncService(
         val docAnamnese = colecaoAnamneses.document(anamneseFbId)
         val snapPadrao = docAnamnese.get().await()
         val padraoJaExiste = snapPadrao.exists()
-
         if (padraoJaExiste) {
-            // Já respondida: não mexe mais (o professor pode reenviar pelo app)
             if (snapPadrao.getString("status") == "RESPONDIDA") return
         } else {
-            // O professor já atribuiu outra anamnese antes do primeiro acesso: não força a padrão
             val existentes = colecaoAnamneses.get().await()
             if (!existentes.isEmpty) return
         }
-
         val hojeStr = java.text.SimpleDateFormat("dd/MM/yyyy", java.util.Locale("pt", "BR"))
             .format(java.util.Date())
         val agoraMs = System.currentTimeMillis()
-
         val opcoesCondicoesJson = org.json.JSONArray().apply {
             listOf(
                 "Hipertensão",
@@ -1378,25 +1599,39 @@ class FirestoreSyncService(
                 "Domingo"
             ).forEach { put(it) }
         }.toString()
-
         val perguntasPadrao = listOf(
             Triple("Qual é o seu principal objetivo com o treinamento?", "TEXTO", ""),
-            Triple("Condições de saúde ou dores articulares", "SIM_NAO_CHECKBOX", opcoesCondicoesJson),
-            Triple("Restrições físicas ou limitações de exercício", "SIM_NAO_CHECKBOX", opcoesRestricoesJson),
+            Triple(
+                "Condições de saúde ou dores articulares",
+                "SIM_NAO_CHECKBOX",
+                opcoesCondicoesJson
+            ),
+            Triple(
+                "Restrições físicas ou limitações de exercício",
+                "SIM_NAO_CHECKBOX",
+                opcoesRestricoesJson
+            ),
             Triple("Você pratica atividade física atualmente?", "SIM_NAO", ""),
-            Triple("Com que frequência pratica atividade física?", "MULTIPLA_ESCOLHA", opcoesFrequenciaJson),
+            Triple(
+                "Com que frequência pratica atividade física?",
+                "MULTIPLA_ESCOLHA",
+                opcoesFrequenciaJson
+            ),
             Triple("Possui alguma lesão ou limitação física?", "SIM_NAO_TEXTO", ""),
             Triple("Utiliza algum medicamento?", "SIM_NAO_TEXTO", ""),
-            Triple("Qual é a sua disponibilidade semanal para treinar?", "CHECKBOX", opcoesDiasSemanaJson),
+            Triple(
+                "Qual é a sua disponibilidade semanal para treinar?",
+                "CHECKBOX",
+                opcoesDiasSemanaJson
+            ),
             Triple("Existe alguma informação adicional que gostaria de compartilhar?", "TEXTO", "")
         )
         val obrigatoriasIdx = setOf(0, 1, 2, 3, 4, 5, 7)
-
         val colecaoPerguntas = docAnamnese.collection("perguntas")
         val idsPerguntasExistentes = if (padraoJaExiste) {
             colecaoPerguntas.get().await().documents.map { it.id }.toSet()
         } else {
-            emptySet()
+            emptySet<String>()
         }
 
         val lote = firestore.batch()
@@ -1472,8 +1707,10 @@ class FirestoreSyncService(
                 consultaRespostas.get().await().documents
             }
         } else {
-            emptyList()
+
+            emptyList<DocumentSnapshot>()
         }
+
         val anamneseDao = database.anamneseAtribuidaDao()
         val perguntaDao = database.perguntaAnamneseAtribuidaDao()
         val respostaDao = database.respostaAnamneseDao()
@@ -1483,18 +1720,15 @@ class FirestoreSyncService(
             val dataEnvioLocal = existente?.dataEnvio ?: ""
             val dataInicioLocal = existente?.dataInicioResposta ?: ""
             val dataRespostaLocal = existente?.dataResposta ?: ""
-
             val foiReenviadaPeloProfessor =
                 existente != null &&
                         updatedAtMillis > existente.updatedAtMillis &&
                         statusRemoto == "PENDENTE"
-
             val statusFinal = if (foiReenviadaPeloProfessor) {
                 "PENDENTE"
             } else {
                 combinarStatus(statusLocal, statusRemoto)
             }
-
             val dataEnvioFinal = if (foiReenviadaPeloProfessor) {
                 dataEnvioRemota
             } else {
@@ -1512,13 +1746,11 @@ class FirestoreSyncService(
             }
             val ehPadraoObrigatoria = identificadorExterno == "PADRAO_OBRIGATORIA" ||
                     nomeModelo.equals("Anamnese Padrão Inicial", ignoreCase = true)
-
             val excluidaFinal = if (ehPadraoObrigatoria && !excluidaRemota) {
                 false
             } else {
                 (existente?.excluida == true) || excluidaRemota
             }
-
             val anamneseLocalId = if (existente == null) {
                 anamneseDao.inserirRecebidaDoFirestore(
                     AnamneseAtribuidaEntity(
@@ -1558,15 +1790,12 @@ class FirestoreSyncService(
                 )
                 existente.id
             }
-
             if (anamneseLocalId <= 0L) {
                 throw IllegalStateException("Não foi possível importar a anamnese $firestoreId.")
             }
-
             if (foiReenviadaPeloProfessor) {
                 respostaDao.excluirPorAnamnese(anamneseLocalId)
             }
-
             val idsPerguntasAtivas = mutableListOf<String>()
             for (perguntaDocumento in perguntasRemotas.documents) {
                 val perguntaFirestoreId =
@@ -1588,7 +1817,6 @@ class FirestoreSyncService(
             if (idsPerguntasAtivas.isNotEmpty()) {
                 perguntaDao.excluirObsoletas(anamneseLocalId, idsPerguntasAtivas)
             }
-
             if (importarRespostas && !foiReenviadaPeloProfessor) {
                 val perfilUsuario = usuarioDao.buscarPorFirebaseUid(uidAutenticado)?.perfil
                 for (respostaDocumento in respostasRemotasDocs) {
@@ -1612,7 +1840,6 @@ class FirestoreSyncService(
                     )
                 }
             }
-
             anamneseLocalId
         }
     }
@@ -1876,16 +2103,8 @@ class FirestoreSyncService(
         alunoFirebaseId: String
     ): ListenerRegistration? {
         if (alunoFirebaseId.isBlank()) return null
-
-        // Debounce "à direita": cada alteração recebida reinicia a contagem e a
-        // sincronização roda uma única vez, depois que as alterações pararem de chegar.
-        // Antes, qualquer evento em até 15 s do anterior era DESCARTADO, e por isso
-        // só a primeira ficha de um programa (ou uma das anamneses) chegava ao aluno.
-        // Os callbacks do Firestore rodam na thread principal, então as variáveis
-        // abaixo não precisam de sincronização.
         var jobAnamneses: Job? = null
         var jobTreinos: Job? = null
-
         val regAnamneses = firestore.collection(COLECAO_ALUNOS)
             .document(alunoFirebaseId)
             .collection("anamneses_atribuidas")
@@ -1893,7 +2112,7 @@ class FirestoreSyncService(
                 if (err != null || snapshots == null || snapshots.metadata.hasPendingWrites()) return@addSnapshotListener
                 jobAnamneses?.cancel()
                 jobAnamneses = scope.launch(Dispatchers.IO) {
-                    delay(3_000L)
+                    delay(800L)
                     sincronizarAnamnesesAtribuidasDoAluno()
                 }
             }
@@ -1904,7 +2123,7 @@ class FirestoreSyncService(
                 if (err != null || snapshots == null || snapshots.metadata.hasPendingWrites()) return@addSnapshotListener
                 jobTreinos?.cancel()
                 jobTreinos = scope.launch(Dispatchers.IO) {
-                    delay(3_000L)
+                    delay(800L)
                     sincronizarTreinosDoAluno()
                 }
             }

@@ -1,5 +1,6 @@
 package br.com.icaros.fitcare
 
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -2587,7 +2588,8 @@ fun TelaDashboard(
     }
     var statusSincronizacao by remember { mutableStateOf("Sincronizado") }
     var nuvemSincronizada by remember { mutableStateOf(true) }
-
+    val scopeSyncProf = rememberCoroutineScope()
+    var sincronizandoManual by remember { mutableStateOf(false) }
     val prefsNotificacoes = remember {
         context.getSharedPreferences("fitcare_notificacoes", Context.MODE_PRIVATE)
     }
@@ -2601,11 +2603,12 @@ fun TelaDashboard(
     }
 
     fun marcarNotificacaoComoLida(chaveNotificacao: String) {
-        val atualizado = idsNotificacoesLidas + chaveNotificacao
+        if (chaveNotificacao in idsNotificacoesLidas) return
+        val atualizado = (idsNotificacoesLidas + chaveNotificacao).toSet()
         idsNotificacoesLidas = atualizado
         prefsNotificacoes.edit()
-            .putStringSet("notificacoes_lidas_ids", atualizado)
-            .apply()
+            .putStringSet("notificacoes_lidas_ids", atualizado.toHashSet())
+            .commit()
     }
 
     fun verificarStatusNuvem() {
@@ -2860,6 +2863,37 @@ fun TelaDashboard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(
+                        enabled = !sincronizandoManual,
+                        onClick = {
+                            scopeSyncProf.launch {
+                                sincronizandoManual = true
+                                statusSincronizacao = "Sincronizando..."
+                                val ok = withContext<Boolean>(Dispatchers.IO) {
+                                    val db = FitCareDatabase.getDatabase(context)
+                                    FirestoreSyncService(db.usuarioDao(), db)
+                                        .sincronizarTudoProfessor(context)
+                                }
+
+                                eventosSyncVersao++
+                                sincronizandoManual = false
+                                nuvemSincronizada = ok
+                                statusSincronizacao = if (ok) "Sincronizado com a nuvem" else "Falha na sincronização"
+                                Toast.makeText(
+                                    context,
+                                    if (ok) "Todos os dados foram sincronizados!" else "Não foi possível concluir a sincronização.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Sincronizar agora",
+                            tint = AzulPrincipal,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    IconButton(
                         onClick = {
                             val novoTema = !temaEscuroAtivoState
                             temaEscuroAtivoState = novoTema
@@ -2903,6 +2937,23 @@ fun TelaDashboard(
                 context.getSharedPreferences(PREFERENCIAS_SESSAO, Context.MODE_PRIVATE)
             }
             val uidProfAtual = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+
+            DisposableEffect(uidProfAtual) {
+                val db = FitCareDatabase.getDatabase(context)
+                val syncService = FirestoreSyncService(db.usuarioDao(), db)
+                val regEventos = syncService.iniciarMonitoramentoEventosProfessor(
+                    scope = scopeSyncProf,
+                    context = context,
+                    professorUid = uidProfAtual,
+                    onNovoEventoRecebido = {
+                        eventosSyncVersao++
+                    }
+                )
+                onDispose {
+                    regEventos?.remove()
+                }
+            }
+
             var fotoProfBase64 by remember(uidProfAtual) {
                 mutableStateOf(prefsProf.getString("foto_prof_b64_$uidProfAtual", null))
             }
@@ -10944,4 +10995,4 @@ fun DialogoAlterarMinhaSenha(
             }
         }
     }
-}
+}
