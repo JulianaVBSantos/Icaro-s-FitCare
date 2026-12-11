@@ -347,9 +347,22 @@ fun TelaAreaAluno(
         HistoricoCargasAlunoStorage.sincronizarDoFirestore(context, idLocal, fbId)
     }
 
-    val anamnesesFlow = remember(idAluno) {
-        if (idAluno != null && idAluno > 0L) anamneseRepository.listarPorAluno(idAluno)
-        else flowOf(emptyList())
+    // A Activity pode restaurar a tela antes de a sessão em memória estar pronta.
+    // A chave da sessão força a recriação do Flow quando o usuário for restaurado,
+    // sem consultar o repositório com uma sessão nula ou de outro perfil.
+    val chaveSessaoAnamnese = SessaoUsuario.usuarioAtual?.let { usuario ->
+        "${usuario.id}:${usuario.perfil}:${usuario.alunoId}"
+    }.orEmpty()
+
+    val anamnesesFlow = remember(idAluno, chaveSessaoAnamnese) {
+        val sessaoAlunoValida = SessaoUsuario.ehAluno() &&
+            SessaoUsuario.usuarioAtual?.alunoId == idAluno
+
+        if (idAluno != null && idAluno > 0L && sessaoAlunoValida) {
+            anamneseRepository.listarPorAluno(idAluno)
+        } else {
+            flowOf(emptyList())
+        }
     }
     val anamneses by anamnesesFlow.collectAsState(initial = emptyList())
 
@@ -435,12 +448,115 @@ fun TelaAreaAluno(
     }
     val documentos by documentosFlow.collectAsState(initial = emptyList())
 
-    var abaAtualAluno by remember(idAluno) { mutableStateOf("DASHBOARD") }
+    // ============================================================
+    // LOTE 1 — Persistência robusta da sessão de treino do aluno
+    // Sobrevive a process death e troca de aplicativo
+    // ============================================================
+
+    // Salva a aba atual também em SharedPreferences para restaurar
+    // mesmo após o processo ser morto pelo sistema.
+    var abaAtualAluno by rememberSaveable(idAluno) { mutableStateOf("DASHBOARD") }
     var anamneseSelecionadaId by remember(idAluno) { mutableStateOf<Long?>(null) }
-    var treinoSelecionadoAlunoId by rememberSaveable(idAluno) { mutableStateOf<Long?>(null) }
+
+    // Prefs dedicadas à execução do treino (por aluno)
+    val prefsExecucaoAluno = remember(idAluno) {
+        context.getSharedPreferences(
+            "fitcare_execucao_aluno_${idAluno ?: 0L}",
+            android.content.Context.MODE_PRIVATE
+        )
+    }
+
+    // Prefs do timer de início do treino
+    val prefsTreinoAtivo = remember(idAluno) {
+        context.getSharedPreferences(
+            "fitcare_treino_ativo_${idAluno ?: 0L}",
+            android.content.Context.MODE_PRIVATE
+        )
+    }
+
+    // Estado da ficha selecionada
+    var treinoSelecionadoAlunoId by rememberSaveable(idAluno) {
+        mutableStateOf(
+            prefsExecucaoAluno.getLong("treino_selecionado", -1L)
+                .takeIf { it > 0L }
+        )
+    }
     val treinoSelecionadoAluno = treinosAluno.firstOrNull { it.id == treinoSelecionadoAlunoId }
-    var treinoEmExecucao by rememberSaveable(idAluno) { mutableStateOf(false) }
-    val exerciciosConcluidosSessao = remember { mutableStateMapOf<Long, Boolean>() }
+
+    // Flag de treino em execução
+    var treinoEmExecucao by rememberSaveable(idAluno) {
+        mutableStateOf(prefsExecucaoAluno.getBoolean("em_execucao", false))
+    }
+
+    // Mapa de exercícios concluídos da sessão atual
+    val exerciciosConcluidosSessao = remember(idAluno) {
+        mutableStateMapOf<Long, Boolean>()
+    }
+
+    // ----------------------------------------------------------
+    // Restauração completa ao entrar / voltar ao app
+    // ----------------------------------------------------------
+    LaunchedEffect(idAluno) {
+        if (idAluno == null || idAluno <= 0L) return@LaunchedEffect
+
+        // 1. Restaura a ficha selecionada
+        val treinoSalvo = prefsExecucaoAluno.getLong("treino_selecionado", -1L)
+            .takeIf { it > 0L }
+        if (treinoSalvo != null) {
+            treinoSelecionadoAlunoId = treinoSalvo
+        }
+
+        // 2. Restaura se estava em execução
+        val emExecucaoSalvo = prefsExecucaoAluno.getBoolean("em_execucao", false)
+        treinoEmExecucao = emExecucaoSalvo
+
+        // 3. Restaura os exercícios concluídos
+        exerciciosConcluidosSessao.clear()
+        if (treinoSalvo != null) {
+            val idsSalvos = prefsExecucaoAluno
+                .getStringSet("concluidos_$treinoSalvo", emptySet())
+                .orEmpty()
+            idsSalvos.forEach { idStr ->
+                idStr.toLongOrNull()?.let { exerciciosConcluidosSessao[it] = true }
+            }
+        }
+
+        // 4. Restaura a aba (evita voltar para o Dashboard)
+        val abaSalva = prefsExecucaoAluno.getString("aba_atual", null)
+        if (!abaSalva.isNullOrBlank()) {
+            abaAtualAluno = abaSalva
+        }
+
+        // 5. Se havia treino em execução, força a tela correta
+        if (emExecucaoSalvo && treinoSalvo != null) {
+            abaAtualAluno = "TREINOS"
+            treinoSelecionadoAlunoId = treinoSalvo
+        }
+    }
+
+    // Salva a aba sempre que mudar
+    LaunchedEffect(abaAtualAluno, idAluno) {
+        if (idAluno != null && idAluno > 0L) {
+            prefsExecucaoAluno.edit()
+                .putString("aba_atual", abaAtualAluno)
+                .apply()
+        }
+    }
+
+    // Salva a ficha selecionada e o estado de execução
+    LaunchedEffect(treinoSelecionadoAlunoId, treinoEmExecucao, idAluno) {
+        if (idAluno == null || idAluno <= 0L) return@LaunchedEffect
+
+        val editor = prefsExecucaoAluno.edit()
+        if (treinoSelecionadoAlunoId != null) {
+            editor.putLong("treino_selecionado", treinoSelecionadoAlunoId!!)
+        } else {
+            editor.remove("treino_selecionado")
+        }
+        editor.putBoolean("em_execucao", treinoEmExecucao)
+        editor.apply()
+    }
+
     val exerciciosSubstituidosAtivos = remember { mutableStateMapOf<Long, Boolean>() }
     var exercicioEditandoCarga by remember(idAluno) { mutableStateOf<ExercicioEntity?>(null) }
     var perguntas by remember { mutableStateOf<List<PerguntaAnamneseAtribuidaEntity>>(emptyList()) }
@@ -1252,12 +1368,7 @@ fun TelaAreaAluno(
 
                             var mostrarDialogoDorAluno by remember { mutableStateOf(false) }
 
-                            val prefsTreinoAtivo = remember(idAluno) {
-                                context.getSharedPreferences(
-                                    "fitcare_treino_ativo_$idAluno",
-                                    android.content.Context.MODE_PRIVATE
-                                )
-                            }
+                            // Usa as prefsTreinoAtivo declaradas no topo (Lote 1)
                             var inicioTreinoMs by remember(tr.id) {
                                 mutableLongStateOf(prefsTreinoAtivo.getLong("inicio_${tr.id}", 0L))
                             }
@@ -1293,16 +1404,41 @@ fun TelaAreaAluno(
                             Button(
                                 onClick = {
                                     if (!treinoAtivo) {
+                                        // === INICIAR TREINO (Lote 1) ===
                                         val agora = System.currentTimeMillis()
                                         inicioTreinoMs = agora
                                         prefsTreinoAtivo.edit().putLong("inicio_${tr.id}", agora).apply()
+
                                         treinoEmExecucao = true
+                                        treinoSelecionadoAlunoId = tr.id
+                                        abaAtualAluno = "TREINOS"
+
+                                        prefsExecucaoAluno.edit()
+                                            .putBoolean("em_execucao", true)
+                                            .putLong("treino_selecionado", tr.id)
+                                            .putString("aba_atual", "TREINOS")
+                                            .remove("concluidos_${tr.id}")
+                                            .apply()
+
                                         exerciciosConcluidosSessao.clear()
                                     } else {
+                                        // === FINALIZAR TREINO (Lote 1) ===
                                         registrarTreinoConcluidoHoje(tr.nome)
                                         inicioTreinoMs = 0L
                                         prefsTreinoAtivo.edit().remove("inicio_${tr.id}").apply()
+
                                         treinoEmExecucao = false
+                                        treinoSelecionadoAlunoId = null
+
+                                        prefsExecucaoAluno.edit()
+                                            .putBoolean("em_execucao", false)
+                                            .remove("concluidos_${tr.id}")
+                                            .remove("treino_selecionado")
+                                            .putString("aba_atual", "TREINOS")
+                                            .apply()
+
+                                        exerciciosConcluidosSessao.clear()
+
                                         Toast.makeText(
                                             context,
                                             "Treino concluído e enviado ao professor!",
@@ -1537,8 +1673,17 @@ fun TelaAreaAluno(
                                                 if (treinoAtivo) {
                                                     Checkbox(
                                                         checked = concluido,
-                                                        onCheckedChange = {
-                                                            exerciciosConcluidosSessao[ex.id] = it
+                                                        onCheckedChange = { marcado ->
+                                                            exerciciosConcluidosSessao[ex.id] = marcado
+                                                            val chave = "concluidos_${tr.id}"
+                                                            val salvos = prefsExecucaoAluno
+                                                                .getStringSet(chave, emptySet())
+                                                                .orEmpty().toMutableSet()
+                                                            if (marcado) salvos.add(ex.id.toString())
+                                                            else salvos.remove(ex.id.toString())
+                                                            prefsExecucaoAluno.edit()
+                                                                .putStringSet(chave, salvos)
+                                                                .apply()
                                                         }
                                                     )
                                                 }
@@ -3311,4 +3456,4 @@ private fun CampoRespostaAnamnese(
             }
         }
     }
-}
+}
