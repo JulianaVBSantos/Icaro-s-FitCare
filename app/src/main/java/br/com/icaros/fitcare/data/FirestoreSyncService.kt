@@ -170,9 +170,18 @@ class FirestoreSyncService(
 
                             val emailNormalizado = aluno.email.trim().lowercase()
 
+                            val profDoc = runCatching {
+                                firestore.collection("usuarios").document(uid).get().await()
+                            }.getOrNull()
+                            val nomeProfessorAtual = profDoc?.getString("nome")
+                                ?.takeIf { it.isNotBlank() }
+                                ?: usuarioLocal.nome
+                            val fotoProfessorAtual = profDoc?.getString("fotoPerfilBase64").orEmpty()
+
                             val dadosRemotos = hashMapOf<String, Any>(
                                 "firebaseId" to remoteDocumentId,
                                 "professorUid" to uid,
+                                "nomeProfessor" to nomeProfessorAtual,
                                 "nome" to aluno.nome,
                                 "email" to emailNormalizado,
                                 "dataCadastro" to aluno.dataCadastro,
@@ -182,6 +191,9 @@ class FirestoreSyncService(
                                 "condicoes" to aluno.condicoes,
                                 "restricoes" to aluno.restricoes
                             )
+                            if (fotoProfessorAtual.isNotBlank()) {
+                                dadosRemotos["fotoProfessorBase64"] = fotoProfessorAtual
+                            }
                             if (alunoAuthUid != null) {
                                 dadosRemotos["alunoAuthUid"] = alunoAuthUid
                             }
@@ -1199,69 +1211,123 @@ class FirestoreSyncService(
                 .toMap()
                 .toMutableMap()
 
+            // Relógio corrigido pelo servidor: os carimbos abaixo não dependem da hora do aparelho.
+            RelogioServidor.sincronizar(context)
             val snap = docRef.get().await()
+            val tsLocal = prefsCat.getLong("atualizadoEm", 0L)
+            val tsRemoto = if (snap.exists()) (snap.getLong("updatedAtMillis") ?: 0L) else 0L
+
+            var persRemotos = emptyList<String>()
+            var ocultosRemotos = emptyList<String>()
+            var catRemotas = emptyMap<String, String>()
+            var vidRemotos = emptyMap<String, String>()
             if (snap.exists()) {
-                val persRemotos =
+                persRemotos =
                     (snap.get("personalizados") as? List<*>)?.mapNotNull { it as? String }
                         ?: emptyList()
-                val ocultosRemotos =
+                ocultosRemotos =
                     (snap.get("ocultos") as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
-                val catRemotas = (snap.get("categorias") as? Map<*, *>)
+                catRemotas = (snap.get("categorias") as? Map<*, *>)
                     ?.mapNotNull { (k, v) -> if (k is String && v is String) k to v else null }
                     ?.toMap() ?: emptyMap()
-                val vidRemotos = (snap.get("videos") as? Map<*, *>)
+                vidRemotos = (snap.get("videos") as? Map<*, *>)
                     ?.mapNotNull { (k, v) -> if (k is String && v is String && v.isNotBlank()) k to v else null }
                     ?.toMap() ?: emptyMap()
+            }
+            val remotoVazio = persRemotos.isEmpty() && ocultosRemotos.isEmpty() &&
+                    catRemotas.isEmpty() && vidRemotos.isEmpty()
+            val localTemDados = personalizadosLocais.isNotEmpty() || ocultosLocais.isNotEmpty() ||
+                    categoriasLocais.isNotEmpty() || videosLocais.isNotEmpty()
 
-                // Mescla segura: nunca apaga cadastros locais se o remoto vier vazio
-                personalizadosLocais.addAll(persRemotos)
-                ocultosLocais.addAll(ocultosRemotos)
-                ocultosLocais.removeAll { o ->
-                    personalizadosLocais.any {
-                        it.equals(
-                            o,
-                            ignoreCase = true
-                        )
+            // Carimbo que será gravado na nuvem (null = não enviar nada).
+            var tsParaEnviar: Long? = null
+
+            when {
+                // Sem documento remoto: envia o que existe localmente.
+                !snap.exists() -> {
+                    tsParaEnviar = if (tsLocal > 0L) tsLocal else RelogioServidor.agora(context)
+                }
+
+                // Aparelho ainda sem carimbo (dados antigos): mescla uma vez, sem apagar nada local.
+                tsLocal == 0L -> {
+                    personalizadosLocais.addAll(persRemotos)
+                    ocultosLocais.addAll(ocultosRemotos)
+                    ocultosLocais.removeAll { o ->
+                        personalizadosLocais.any { it.equals(o, ignoreCase = true) }
                     }
-                }
-
-                for ((k, v) in catRemotas) {
-                    if (!categoriasLocais.containsKey(k) && v.isNotBlank()) {
-                        categoriasLocais[k] = v
+                    for ((k, v) in catRemotas) {
+                        if (!categoriasLocais.containsKey(k) && v.isNotBlank()) categoriasLocais[k] = v
                     }
-                }
-                for ((k, v) in vidRemotos) {
-                    if (videosLocais[k].isNullOrBlank() && v.isNotBlank()) {
-                        videosLocais[k] = v
+                    for ((k, v) in vidRemotos) {
+                        if (videosLocais[k].isNullOrBlank() && v.isNotBlank()) videosLocais[k] = v
                     }
+                    prefsCat.edit()
+                        .putString("personalizados", org.json.JSONArray(personalizadosLocais.toList()).toString())
+                        .putString("ocultos", org.json.JSONArray(ocultosLocais.toList()).toString())
+                        .apply()
+                    prefsCategorias.edit().apply {
+                        categoriasLocais.forEach { (k, v) -> putString(k, v) }
+                        apply()
+                    }
+                    prefsVideos.edit().apply {
+                        videosLocais.forEach { (k, v) -> putString(k, v) }
+                        apply()
+                    }
+                    tsParaEnviar = RelogioServidor.agora(context)
                 }
 
-                prefsCat.edit()
-                    .putString(
-                        "personalizados",
-                        org.json.JSONArray(personalizadosLocais.toList()).toString()
-                    )
-                    .putString("ocultos", org.json.JSONArray(ocultosLocais.toList()).toString())
-                    .apply()
+                // Nuvem mais recente: adota a nuvem por inteiro (inclusive exclusões).
+                tsRemoto > tsLocal && !(remotoVazio && localTemDados) -> {
+                    personalizadosLocais.clear(); personalizadosLocais.addAll(persRemotos)
+                    ocultosLocais.clear(); ocultosLocais.addAll(ocultosRemotos)
+                    ocultosLocais.removeAll { o ->
+                        personalizadosLocais.any { it.equals(o, ignoreCase = true) }
+                    }
+                    categoriasLocais.clear(); categoriasLocais.putAll(catRemotas.filterValues { it.isNotBlank() })
 
-                prefsCategorias.edit().apply {
-                    categoriasLocais.forEach { (k, v) -> putString(k, v) }
-                    apply()
+                    prefsCat.edit()
+                        .putString("personalizados", org.json.JSONArray(personalizadosLocais.toList()).toString())
+                        .putString("ocultos", org.json.JSONArray(ocultosLocais.toList()).toString())
+                        .putLong("atualizadoEm", tsRemoto)
+                        .apply()
+                    prefsCategorias.edit().apply {
+                        clear()
+                        categoriasLocais.forEach { (k, v) -> putString(k, v) }
+                        apply()
+                    }
+                    // Mantém vídeos que são arquivos locais deste aparelho (não sincronizáveis).
+                    prefsVideos.edit().apply {
+                        prefsVideos.all.forEach { (k, v) ->
+                            if (!(v is String && v.startsWith("/"))) remove(k)
+                        }
+                        vidRemotos.forEach { (k, v) -> putString(k, v) }
+                        apply()
+                    }
+                    videosLocais.clear(); videosLocais.putAll(vidRemotos)
                 }
-                prefsVideos.edit().apply {
-                    videosLocais.forEach { (k, v) -> putString(k, v) }
-                    apply()
+
+                // Local mais recente (ou nuvem vazia suspeita): envia o local.
+                tsLocal > tsRemoto || (remotoVazio && localTemDados) -> {
+                    tsParaEnviar = if (tsLocal > 0L) tsLocal else RelogioServidor.agora(context)
                 }
+
+                // Mesmo carimbo: já está sincronizado.
+                else -> Unit
             }
 
-            val payload = hashMapOf<String, Any>(
-                "personalizados" to personalizadosLocais.toList(),
-                "ocultos" to ocultosLocais.toList(),
-                "categorias" to categoriasLocais,
-                "videos" to videosLocais,
-                "updatedAtMillis" to System.currentTimeMillis()
-            )
-            docRef.set(payload, SetOptions.merge()).await()
+            val ts = tsParaEnviar
+            if (ts != null) {
+                prefsCat.edit().putLong("atualizadoEm", ts).apply()
+                val payload = hashMapOf<String, Any>(
+                    "personalizados" to personalizadosLocais.toList(),
+                    "ocultos" to ocultosLocais.toList(),
+                    "categorias" to categoriasLocais,
+                    "videos" to videosLocais,
+                    "updatedAtMillis" to ts
+                )
+                // Sem merge: com merge, chaves removidas de categorias/vídeos continuariam na nuvem.
+                docRef.set(payload).await()
+            }
             true
         } catch (e: CancellationException) {
             throw e
@@ -1279,12 +1345,15 @@ class FirestoreSyncService(
             val r1 = sincronizarAlunos()
             val r2 = sincronizarLeituraAlunos()
             val r3 = sincronizarCatalogoExercicios(context)
-            val r4 = runCatching {
+            val r4 = try {
                 br.com.icaros.fitcare.BibliotecaProgramasStorage.sincronizarBibliotecaComFirestore(
                     context
                 )
-                true
-            }.getOrDefault(false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                false
+            }
             val r5 = sincronizarModelosAnamnese()
             val r6 = sincronizarAnamnesesAtribuidas()
             val r7 = sincronizarTreinos()

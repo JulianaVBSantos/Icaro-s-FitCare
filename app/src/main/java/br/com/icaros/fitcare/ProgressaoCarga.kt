@@ -24,9 +24,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import br.com.icaros.fitcare.data.AlunoRepository
+import br.com.icaros.fitcare.data.FitCareDatabase
+import br.com.icaros.fitcare.data.TreinoEntity
+import kotlinx.coroutines.flow.flowOf
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -302,6 +306,29 @@ fun TelaProgressaoCargaAluno(
     }
     var exercicioSelecionado by remember { mutableStateOf<String?>(null) }
     var falhaSincronizacao by remember(alunoId) { mutableStateOf(false) }
+    var fichaSelecionadaId by remember(alunoId) { mutableStateOf<Long?>(null) }
+    var mostrarSeletorFicha by remember { mutableStateOf(false) }
+
+    val db = remember { FitCareDatabase.getDatabase(context) }
+    val treinosAluno by remember(alunoId) {
+        if (alunoId > 0L) db.treinoDao().listarTreinosDoAluno(alunoId) else flowOf(emptyList())
+    }.collectAsState(initial = emptyList())
+
+    val nomesExerciciosFicha by produceState(initialValue = emptySet<String>(), fichaSelecionadaId, alunoId) {
+        val idFicha = fichaSelecionadaId
+        if (idFicha == null || idFicha <= 0L) {
+            value = emptySet()
+        } else {
+            value = withContext(Dispatchers.IO) {
+                runCatching {
+                    db.treinoDao().listarExerciciosDoAluno(idFicha, alunoId).first()
+                        .map { it.nome.trim().lowercase(Locale.ROOT) }
+                        .filter { it.isNotBlank() }
+                        .toSet()
+                }.getOrDefault(emptySet())
+            }
+        }
+    }
 
     LaunchedEffect(alunoId, aluno?.firebaseId) {
         val fbId = aluno?.firebaseId
@@ -318,13 +345,20 @@ fun TelaProgressaoCargaAluno(
         }
     }
 
-    val filtrados = remember(busca, listaHistorico) {
-        val t = busca.trim()
-        if (t.isBlank()) listaHistorico
-        else listaHistorico.filter { it.first.contains(t, ignoreCase = true) }
+    val filtrados = remember(busca, listaHistorico, nomesExerciciosFicha, fichaSelecionadaId) {
+        val termo = busca.trim()
+        var base = listaHistorico
+        if (fichaSelecionadaId != null && nomesExerciciosFicha.isNotEmpty() && termo.isBlank()) {
+            base = base.filter { (nome, _) ->
+                nome.trim().lowercase(Locale.ROOT) in nomesExerciciosFicha
+            }
+        }
+        if (termo.isBlank()) base
+        else base.filter { it.first.contains(termo, ignoreCase = true) }
     }
 
     val itemAtivo = filtrados.firstOrNull { it.first == exercicioSelecionado } ?: filtrados.firstOrNull()
+    val fichaAtual = treinosAluno.firstOrNull { it.id == fichaSelecionadaId }
 
     Column(
         modifier = Modifier
@@ -357,6 +391,66 @@ fun TelaProgressaoCargaAluno(
                 fontSize = 12.sp,
                 color = if (temaEscuroAtivoState) Color(0xFFA2B5C8) else Color(0xFF526579)
             )
+            Button(
+                onClick = { mostrarSeletorFicha = true },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(
+                    text = if (fichaAtual != null) {
+                        "Ficha: ${fichaAtual.nome}"
+                    } else {
+                        "SELECIONE A FICHA PARA VERIFICAR A PROGRESSÃO DE CARGA"
+                    },
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp
+                )
+            }
+            if (fichaAtual != null) {
+                Text(
+                    text = "Mostrando exercícios desta ficha. Use a busca para localizar exercícios de fichas antigas.",
+                    fontSize = 12.sp,
+                    color = if (temaEscuroAtivoState) Color(0xFFA2B5C8) else Color(0xFF526579)
+                )
+                TextButton(onClick = {
+                    fichaSelecionadaId = null
+                    busca = ""
+                }) {
+                    Text("Limpar seleção de ficha", fontSize = 12.sp)
+                }
+            }
+            if (mostrarSeletorFicha) {
+                AlertDialog(
+                    onDismissRequest = { mostrarSeletorFicha = false },
+                    title = { Text("Fichas atuais do aluno") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (treinosAluno.isEmpty()) {
+                                Text("Nenhuma ficha disponível no momento.")
+                            } else {
+                                treinosAluno.forEach { tr ->
+                                    OutlinedButton(
+                                        onClick = {
+                                            fichaSelecionadaId = tr.id
+                                            exercicioSelecionado = null
+                                            busca = ""
+                                            mostrarSeletorFicha = false
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(tr.nome, fontSize = 13.sp)
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { mostrarSeletorFicha = false }) {
+                            Text("Fechar")
+                        }
+                    }
+                )
+            }
             if (falhaSincronizacao) {
                 Text(
                     text = "Não foi possível atualizar com a nuvem agora. Mostrando o que está salvo neste aparelho.",

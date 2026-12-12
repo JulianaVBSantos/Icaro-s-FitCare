@@ -14,6 +14,8 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import br.com.icaros.fitcare.BibliotecaProgramasStorage
 import br.com.icaros.fitcare.CatalogoExerciciosStorage
+import br.com.icaros.fitcare.EventoAlunoStorage
+import br.com.icaros.fitcare.FitCareMessagingService
 import com.google.firebase.auth.FirebaseAuth
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
@@ -82,6 +84,10 @@ class AlunoSyncWorker(
                     syncService.sincronizarTreinos()
                     syncService.sincronizarEventosAlunosProfessor(applicationContext)
                     syncService.sincronizarNotificacoesLidasProfessor(applicationContext)
+
+                    // Sem servidor/Cloud Function: avisa o professor, mesmo com o app fechado,
+                    // sobre treinos concluídos que chegaram nesta sincronização.
+                    notificarTreinosConcluidosPendentes(database)
                 }
 
                 "ALUNO" -> {
@@ -110,6 +116,52 @@ class AlunoSyncWorker(
         } catch (e: Exception) {
             Log.e(TAG, "Erro inesperado durante a sincronização.", e)
             Result.retry()
+        }
+    }
+
+    private suspend fun notificarTreinosConcluidosPendentes(database: FitCareDatabase) {
+        try {
+            val prefs = applicationContext.getSharedPreferences(
+                "fitcare_notificacoes",
+                Context.MODE_PRIVATE
+            )
+            val lidas = prefs.getStringSet("notificacoes_lidas_ids", emptySet())
+                ?.toSet().orEmpty()
+            val jaNotificadas = prefs.getStringSet("notificacoes_push_exibidas_ids", emptySet())
+                ?.toMutableSet() ?: mutableSetOf()
+            var houveNova = false
+
+            val conclusoes = EventoAlunoStorage(applicationContext).listarTodos()
+                .filter {
+                    it.tipo.equals("Treino", ignoreCase = true) &&
+                            it.titulo.startsWith("Treino concluído", ignoreCase = true)
+                }
+                .sortedByDescending { it.id }
+                .take(40)
+
+            for (ev in conclusoes) {
+                val chave = "conclusao_${ev.id}"
+                if (chave in lidas || chave in jaNotificadas) continue
+                val nomeAluno = database.alunoDao().buscarPorIdDireto(ev.alunoId)?.nome ?: "Aluno"
+                val detalhe = ev.titulo.removePrefix("Treino concluído: ").ifBlank { ev.titulo }
+                FitCareMessagingService.exibirNotificacao(
+                    context = applicationContext,
+                    titulo = "Treino concluído",
+                    mensagem = "$nomeAluno finalizou: $detalhe",
+                    notificacaoId = (ev.id % Int.MAX_VALUE).toInt()
+                )
+                jaNotificadas.add(chave)
+                houveNova = true
+            }
+            if (houveNova) {
+                prefs.edit()
+                    .putStringSet("notificacoes_push_exibidas_ids", jaNotificadas)
+                    .apply()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Falha ao notificar treinos concluídos.", e)
         }
     }
 

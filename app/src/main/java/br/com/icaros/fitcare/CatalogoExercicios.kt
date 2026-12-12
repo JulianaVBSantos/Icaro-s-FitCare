@@ -1,6 +1,7 @@
 package br.com.icaros.fitcare
 
 import kotlinx.coroutines.launch
+import br.com.icaros.fitcare.data.RelogioServidor
 import android.content.Context
 import android.net.Uri
 import androidx.compose.foundation.clickable
@@ -25,6 +26,12 @@ data class ItemCatalogoExercicio(
 )
 
 object CatalogoExerciciosStorage {
+
+    /** Carimbo da última alteração local do catálogo (usado pela sync para propagar exclusões). */
+    private fun marcarCatalogoAlterado(context: Context) {
+        context.getSharedPreferences("fitcare_catalogo_exercicios", Context.MODE_PRIVATE)
+            .edit().putLong("atualizadoEm", RelogioServidor.agora(context)).apply()
+    }
 
     private val SHORTS_IDS_MAP = mapOf(
         "abdominal completo com joelhos estendidos" to "Q4cd3l9tAxE",
@@ -91,6 +98,7 @@ object CatalogoExerciciosStorage {
         } else {
             prefsVideos.edit().putString(chave, videoUrl.trim()).apply()
         }
+        marcarCatalogoAlterado(context)
         dispararSyncCatalogoBackground(context)
     }
 
@@ -832,6 +840,7 @@ object CatalogoExerciciosStorage {
             .putString("personalizados", JSONArray(atuais.toList()).toString())
             .putString("ocultos", JSONArray(ocultos.toList()).toString())
             .apply()
+        marcarCatalogoAlterado(context)
         dispararSyncCatalogoBackground(context)
     }
 
@@ -869,6 +878,7 @@ object CatalogoExerciciosStorage {
             .edit().remove(limpo.lowercase()).apply()
         context.getSharedPreferences("fitcare_catalogo_categorias_prof", Context.MODE_PRIVATE)
             .edit().remove(limpo.lowercase()).apply()
+        marcarCatalogoAlterado(context)
         dispararSyncCatalogoBackground(context)
     }
 }

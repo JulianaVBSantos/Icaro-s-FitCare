@@ -66,6 +66,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import androidx.compose.runtime.saveable.rememberSaveable
+
 private fun ehOpcaoOutro(opcao: String): Boolean {
     val norm = opcao.trim().lowercase(Locale.ROOT)
     return norm == "outro" || norm == "outros" || norm == "outra" || norm == "outras"
@@ -101,6 +102,25 @@ private fun respostaEstaPreenchida(
     if (itens.any { ehOpcaoOutro(it) }) return false
     if (itens.any { it.equals("Outro:", ignoreCase = true) }) return false
     return true
+}
+
+
+private fun parsearSegundosDescanso(texto: String): Int {
+    val limpo = texto.trim()
+    if (limpo.isBlank()) return 60
+    val mmss = Regex("^(\\d{1,2}):(\\d{2})$").matchEntire(limpo)
+    if (mmss != null) {
+        val m = mmss.groupValues[1].toIntOrNull() ?: 0
+        val s = mmss.groupValues[2].toIntOrNull() ?: 0
+        return (m * 60 + s).coerceAtLeast(0)
+    }
+    val soNumeros = limpo.filter { it.isDigit() }
+    return soNumeros.toIntOrNull()?.coerceAtLeast(0) ?: 60
+}
+
+private fun parsearNumeroSeries(texto: String): Int {
+    val n = texto.filter { it.isDigit() }.toIntOrNull()
+    return (n ?: 3).coerceIn(1, 20)
 }
 
 private fun formatarRespostaAluno(
@@ -268,7 +288,8 @@ fun TelaAreaAluno(
     }
     var idAlunoResolvido by rememberSaveable {
         mutableStateOf(
-            (alunoId ?: SessaoUsuario.usuarioAtual?.alunoId ?: prefsSessao.getLong("aluno_id_resolvido", 0L))
+            (alunoId ?: SessaoUsuario.usuarioAtual?.alunoId
+            ?: prefsSessao.getLong("aluno_id_resolvido", 0L))
                 .takeIf { it > 0L }
         )
     }
@@ -289,7 +310,8 @@ fun TelaAreaAluno(
                         prefsSessao.edit().putString("email_aluno_logado", emailSalvoAluno).apply()
                     }
                 } else if (emailSalvoAluno.isNotBlank()) {
-                    val ent = db.alunoDao().buscarPorEmail(emailSalvoAluno.trim().lowercase(Locale.ROOT))
+                    val ent =
+                        db.alunoDao().buscarPorEmail(emailSalvoAluno.trim().lowercase(Locale.ROOT))
                     if (ent != null) {
                         idAlunoResolvido = ent.id
                         prefsSessao.edit()
@@ -356,7 +378,7 @@ fun TelaAreaAluno(
 
     val anamnesesFlow = remember(idAluno, chaveSessaoAnamnese) {
         val sessaoAlunoValida = SessaoUsuario.ehAluno() &&
-            SessaoUsuario.usuarioAtual?.alunoId == idAluno
+                SessaoUsuario.usuarioAtual?.alunoId == idAluno
 
         if (idAluno != null && idAluno > 0L && sessaoAlunoValida) {
             anamneseRepository.listarPorAluno(idAluno)
@@ -384,21 +406,61 @@ fun TelaAreaAluno(
             withContext(Dispatchers.IO) {
                 try {
                     val dbFs = FirebaseFirestore.getInstance()
+                    val uidAluno = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
                     val alunoEnt = db.alunoDao().buscarPorIdDireto(idAluno)
                     var fbId = alunoEnt?.firebaseId.orEmpty()
+
+                    // 1. Se ainda não tem firebaseId no Room, busca no doc usuarios/{uidAluno}
+                    var profUid = ""
+                    if (uidAluno.isNotBlank()) {
+                        val userAlunoSnap = runCatching {
+                            dbFs.collection("usuarios").document(uidAluno).get().await()
+                        }.getOrNull()
+                        if (userAlunoSnap != null && userAlunoSnap.exists()) {
+                            if (fbId.isBlank()) {
+                                fbId = userAlunoSnap.getString("alunoFirebaseId")
+                                    ?: userAlunoSnap.getString("firebaseId")
+                                            ?: ""
+                            }
+                            profUid = userAlunoSnap.getString("professorUid").orEmpty()
+                        }
+                    }
+
+                    // 2. Busca o documento do aluno em "alunos/{fbId}"
                     var alunoDocSnap = if (fbId.isNotBlank()) {
-                        runCatching { dbFs.collection("alunos").document(fbId).get().await() }.getOrNull()
+                        runCatching {
+                            dbFs.collection("alunos").document(fbId).get().await()
+                        }.getOrNull()
                     } else null
 
+                    // 3. Fallback por e-mail em "alunos"
                     if ((alunoDocSnap == null || !alunoDocSnap.exists()) && emailSalvoAluno.isNotBlank()) {
                         val querySnap = runCatching {
                             dbFs.collection("alunos")
-                                .whereEqualTo("email", emailSalvoAluno.trim().lowercase(Locale.ROOT))
+                                .whereEqualTo(
+                                    "email",
+                                    emailSalvoAluno.trim().lowercase(Locale.ROOT)
+                                )
                                 .limit(1)
                                 .get()
                                 .await()
                         }.getOrNull()
                         alunoDocSnap = querySnap?.documents?.firstOrNull()
+                        if (alunoDocSnap != null && alunoDocSnap.exists()) {
+                            fbId = alunoDocSnap.id
+                        }
+                    }
+
+                    // 3b. Fallback por alunoAuthUid em "alunos"
+                    if ((alunoDocSnap == null || !alunoDocSnap.exists()) && uidAluno.isNotBlank()) {
+                        val queryUidSnap = runCatching {
+                            dbFs.collection("alunos")
+                                .whereEqualTo("alunoAuthUid", uidAluno)
+                                .limit(1)
+                                .get()
+                                .await()
+                        }.getOrNull()
+                        alunoDocSnap = queryUidSnap?.documents?.firstOrNull()
                         if (alunoDocSnap != null && alunoDocSnap.exists()) {
                             fbId = alunoDocSnap.id
                         }
@@ -418,24 +480,28 @@ fun TelaAreaAluno(
                         }
                     }
 
-                    if (alunoDocSnap != null && alunoDocSnap.exists()) {
-                        var nomeProf = alunoDocSnap.getString("nomeProfessor").orEmpty()
-                        var fotoProf = alunoDocSnap.getString("fotoProfessorBase64")
-                        val profUid = alunoDocSnap.getString("professorUid").orEmpty()
-                        if ((nomeProf.isBlank() || fotoProf.isNullOrBlank()) && profUid.isNotBlank()) {
-                            val profSnap = runCatching {
-                                dbFs.collection("usuarios")
-                                    .document(profUid)
-                                    .get()
-                                    .await()
-                            }.getOrNull()
-                            if (profSnap != null && profSnap.exists()) {
-                                if (nomeProf.isBlank()) nomeProf = profSnap.getString("nome").orEmpty()
-                                if (fotoProf.isNullOrBlank()) fotoProf = profSnap.getString("fotoPerfilBase64")
-                            }
-                        }
-                        infoProfessor = nomeProf to fotoProf
+                    var nomeProf = alunoDocSnap?.getString("nomeProfessor").orEmpty()
+                    var fotoProf = alunoDocSnap?.getString("fotoProfessorBase64")
+                    if (profUid.isBlank()) {
+                        profUid = alunoDocSnap?.getString("professorUid").orEmpty()
                     }
+
+                    // 4. Fallback direto na coleção "usuarios/{profUid}" do professor
+                    if ((nomeProf.isBlank() || fotoProf.isNullOrBlank()) && profUid.isNotBlank()) {
+                        val profSnap = runCatching {
+                            dbFs.collection("usuarios")
+                                .document(profUid)
+                                .get()
+                                .await()
+                        }.getOrNull()
+                        if (profSnap != null && profSnap.exists()) {
+                            if (nomeProf.isBlank()) nomeProf = profSnap.getString("nome").orEmpty()
+                            if (fotoProf.isNullOrBlank()) fotoProf =
+                                profSnap.getString("fotoPerfilBase64")
+                        }
+                    }
+
+                    infoProfessor = nomeProf to fotoProf
                 } catch (_: Exception) {
                 }
             }
@@ -559,6 +625,9 @@ fun TelaAreaAluno(
 
     val exerciciosSubstituidosAtivos = remember { mutableStateMapOf<Long, Boolean>() }
     var exercicioEditandoCarga by remember(idAluno) { mutableStateOf<ExercicioEntity?>(null) }
+    var exercicioSecundarioEditandoCarga by remember(idAluno) {
+        mutableStateOf<Pair<ExercicioEntity, DadosExercicioSecundario>?>(null)
+    }
     var perguntas by remember { mutableStateOf<List<PerguntaAnamneseAtribuidaEntity>>(emptyList()) }
     var respostas by remember { mutableStateOf<Map<Long, String>>(emptyMap()) }
     var carregando by remember { mutableStateOf(false) }
@@ -618,10 +687,12 @@ fun TelaAreaAluno(
             }
         }
     }
+
     suspend fun aguardarSalvamentos() {
         salvamentosPendentes.values.toList().forEach { it.join() }
         salvamentosPendentes.clear()
     }
+
     var mostrarNotificacoesAluno by remember { mutableStateOf(false) }
     val uidAlunoLogado = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
     var mostrarDialogoAlterarSenhaAluno by remember(uidAlunoLogado) {
@@ -643,11 +714,13 @@ fun TelaAreaAluno(
                 ?: emptySet()
         )
     }
+
     fun marcarNotifAlunoComoLida(chave: String) {
         val novo = idsLidasAluno + chave
         idsLidasAluno = novo
         prefsNotifAluno.edit().putStringSet("lidas_ids", novo).apply()
     }
+
     val assinaturaTreinos by produceState(
         initialValue = emptyList<Triple<TreinoEntity, String, String>>(),
         key1 = treinosAluno
@@ -692,9 +765,11 @@ fun TelaAreaAluno(
                     mensagemErro = ""
                 }
             }
+
             treinoSelecionadoAlunoId != null -> {
                 treinoSelecionadoAlunoId = null
             }
+
             abaAtualAluno != "DASHBOARD" -> {
                 abaAtualAluno = "DASHBOARD"
             }
@@ -838,7 +913,8 @@ fun TelaAreaAluno(
                     fotoProfBase64?.takeIf { it.isNotBlank() }?.let { b64 ->
                         runCatching {
                             val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
-                            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                ?.asImageBitmap()
                         }.getOrNull()
                     }
                 }
@@ -1096,7 +1172,8 @@ fun TelaAreaAluno(
                                     carregando = true
                                     mensagemErro = ""
                                     aguardarSalvamentos()
-                                    val todasDoRoom = anamneseRepository.buscarPerguntas(anamneseSelecionadaId!!)
+                                    val todasDoRoom =
+                                        anamneseRepository.buscarPerguntas(anamneseSelecionadaId!!)
                                     val respostasPorTexto = perguntas.associate { p ->
                                         p.texto.trim().lowercase() to (respostas[p.id] ?: "")
                                     }
@@ -1122,7 +1199,8 @@ fun TelaAreaAluno(
                                     )
                                     withContext(Dispatchers.IO) {
                                         try {
-                                            val syncService = FirestoreSyncService(db.usuarioDao(), db)
+                                            val syncService =
+                                                FirestoreSyncService(db.usuarioDao(), db)
                                             syncService.sincronizarAnamnesesAtribuidasDoAluno()
                                             syncService.sincronizarTreinosDoAluno()
                                         } catch (_: Exception) {
@@ -1302,7 +1380,10 @@ fun TelaAreaAluno(
                                     Box(
                                         modifier = Modifier
                                             .size(38.dp)
-                                            .background(corDestaque.copy(alpha = 0.15f), RoundedCornerShape(10.dp)),
+                                            .background(
+                                                corDestaque.copy(alpha = 0.15f),
+                                                RoundedCornerShape(10.dp)
+                                            ),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
@@ -1335,6 +1416,7 @@ fun TelaAreaAluno(
                             }
                         }
                     }
+
                     "TREINOS" -> {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1367,6 +1449,25 @@ fun TelaAreaAluno(
                                 .collectAsState(initial = emptyList())
 
                             var mostrarDialogoDorAluno by remember { mutableStateOf(false) }
+                            var mostrarResumoConclusao by remember { mutableStateOf(false) }
+                            var resumoDuracaoSeg by remember { mutableLongStateOf(0L) }
+                            var resumoExerciciosConcluidos by remember {
+                                mutableStateOf<List<String>>(
+                                    emptyList()
+                                )
+                            }
+                            var resumoProgressaoCarga by remember {
+                                mutableStateOf<List<String>>(
+                                    emptyList()
+                                )
+                            }
+                            var exercicioEmExecucaoSeries by remember {
+                                mutableStateOf<ExercicioEntity?>(
+                                    null
+                                )
+                            }
+                            var timerDescansoSegundos by remember { mutableStateOf<Int?>(null) }
+                            var timerDescansoTitulo by remember { mutableStateOf("") }
 
                             // Usa as prefsTreinoAtivo declaradas no topo (Lote 1)
                             var inicioTreinoMs by remember(tr.id) {
@@ -1377,20 +1478,29 @@ fun TelaAreaAluno(
                             if (treinoAtivo) {
                                 var segundosPassados by remember(inicioTreinoMs) {
                                     mutableLongStateOf(
-                                        ((System.currentTimeMillis() - inicioTreinoMs) / 1000L).coerceAtLeast(0L)
+                                        ((System.currentTimeMillis() - inicioTreinoMs) / 1000L).coerceAtLeast(
+                                            0L
+                                        )
                                     )
                                 }
                                 LaunchedEffect(inicioTreinoMs) {
                                     while (true) {
                                         delay(1000L)
                                         segundosPassados =
-                                            ((System.currentTimeMillis() - inicioTreinoMs) / 1000L).coerceAtLeast(0L)
+                                            ((System.currentTimeMillis() - inicioTreinoMs) / 1000L).coerceAtLeast(
+                                                0L
+                                            )
                                     }
                                 }
                                 val mins = segundosPassados / 60
                                 val segs = segundosPassados % 60
                                 Text(
-                                    text = String.format(Locale.ROOT, "⏱ Tempo de execução: %02d:%02d", mins, segs),
+                                    text = String.format(
+                                        Locale.ROOT,
+                                        "⏱ Tempo de execução: %02d:%02d",
+                                        mins,
+                                        segs
+                                    ),
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = corTextoSecundario,
@@ -1407,7 +1517,8 @@ fun TelaAreaAluno(
                                         // === INICIAR TREINO (Lote 1) ===
                                         val agora = System.currentTimeMillis()
                                         inicioTreinoMs = agora
-                                        prefsTreinoAtivo.edit().putLong("inicio_${tr.id}", agora).apply()
+                                        prefsTreinoAtivo.edit().putLong("inicio_${tr.id}", agora)
+                                            .apply()
 
                                         treinoEmExecucao = true
                                         treinoSelecionadoAlunoId = tr.id
@@ -1422,28 +1533,22 @@ fun TelaAreaAluno(
 
                                         exerciciosConcluidosSessao.clear()
                                     } else {
-                                        // === FINALIZAR TREINO (Lote 1) ===
-                                        registrarTreinoConcluidoHoje(tr.nome)
-                                        inicioTreinoMs = 0L
-                                        prefsTreinoAtivo.edit().remove("inicio_${tr.id}").apply()
-
-                                        treinoEmExecucao = false
-                                        treinoSelecionadoAlunoId = null
-
-                                        prefsExecucaoAluno.edit()
-                                            .putBoolean("em_execucao", false)
-                                            .remove("concluidos_${tr.id}")
-                                            .remove("treino_selecionado")
-                                            .putString("aba_atual", "TREINOS")
-                                            .apply()
-
-                                        exerciciosConcluidosSessao.clear()
-
-                                        Toast.makeText(
-                                            context,
-                                            "Treino concluído e enviado ao professor!",
-                                            Toast.LENGTH_LONG
-                                        ).show()
+                                        // === FINALIZAR TREINO (Lote 4) ===
+                                        val duracao = if (inicioTreinoMs > 0L) {
+                                            ((System.currentTimeMillis() - inicioTreinoMs) / 1000L).coerceAtLeast(
+                                                0L
+                                            )
+                                        } else 0L
+                                        resumoDuracaoSeg = duracao
+                                        val concluidosIds =
+                                            exerciciosConcluidosSessao.filter { it.value }.keys
+                                        resumoExerciciosConcluidos = exerciciosDoTreino
+                                            .filter { it.id in concluidosIds }
+                                            .map { it.nome }
+                                        resumoProgressaoCarga = exerciciosDoTreino
+                                            .filter { it.carga.isNotBlank() }
+                                            .map { "${it.nome}: ${it.carga}" }
+                                        mostrarResumoConclusao = true
                                     }
                                 },
                                 modifier = Modifier
@@ -1451,13 +1556,77 @@ fun TelaAreaAluno(
                                     .height(48.dp),
                                 shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (treinoAtivo) Color(0xFF36844A) else Color(0xFF002B5C),
+                                    containerColor = if (treinoAtivo) Color(0xFF36844A) else Color(
+                                        0xFF002B5C
+                                    ),
                                     contentColor = Color.White
                                 )
                             ) {
                                 Text(
                                     text = if (treinoAtivo) "✓ FINALIZAR TREINO DE HOJE" else "▶ INICIAR TREINO",
                                     fontWeight = FontWeight.Bold
+                                )
+                            }
+
+                            if (mostrarResumoConclusao) {
+                                DialogoResumoConclusaoTreino(
+                                    nomeTreino = tr.nome,
+                                    duracaoSegundos = resumoDuracaoSeg,
+                                    exerciciosConcluidos = resumoExerciciosConcluidos,
+                                    progressaoCarga = resumoProgressaoCarga,
+                                    corCartao = corCartao,
+                                    corTextoPrincipal = corTextoPrincipal,
+                                    corTextoSecundario = corTextoSecundario,
+                                    onRegistrarDor = {
+                                        mostrarResumoConclusao = false
+                                        mostrarDialogoDorAluno = true
+                                    },
+                                    onFecharSemFinalizar = {
+                                        mostrarResumoConclusao = false
+                                    },
+                                    onConcluir = {
+                                        mostrarResumoConclusao = false
+                                        registrarTreinoConcluidoHoje(tr.nome)
+                                        inicioTreinoMs = 0L
+                                        prefsTreinoAtivo.edit().remove("inicio_${tr.id}").apply()
+                                        treinoEmExecucao = false
+                                        treinoSelecionadoAlunoId = null
+                                        prefsExecucaoAluno.edit()
+                                            .putBoolean("em_execucao", false)
+                                            .remove("concluidos_${tr.id}")
+                                            .remove("treino_selecionado")
+                                            .putString("aba_atual", "TREINOS")
+                                            .apply()
+                                        exerciciosConcluidosSessao.clear()
+                                        Toast.makeText(
+                                            context,
+                                            "Treino concluído e enviado ao professor!",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                )
+                            }
+
+                            timerDescansoSegundos?.let { segsIniciais ->
+                                DialogoTimerDescanso(
+                                    titulo = timerDescansoTitulo.ifBlank { "Descanso" },
+                                    segundosIniciais = segsIniciais,
+                                    onFechar = { timerDescansoSegundos = null }
+                                )
+                            }
+
+                            exercicioEmExecucaoSeries?.let { exExec ->
+                                DialogoExecucaoSeriesExercicio(
+                                    exercicio = exExec,
+                                    corCartao = corCartao,
+                                    corTextoPrincipal = corTextoPrincipal,
+                                    corTextoSecundario = corTextoSecundario,
+                                    corDestaque = corDestaque,
+                                    onIniciarTimer = { titulo, segs ->
+                                        timerDescansoTitulo = titulo
+                                        timerDescansoSegundos = segs
+                                    },
+                                    onFechar = { exercicioEmExecucaoSeries = null }
                                 )
                             }
 
@@ -1637,127 +1806,445 @@ fun TelaAreaAluno(
                                 )
                             }
                             Spacer(modifier = Modifier.height(12.dp))
-                            var videoEmReproducao by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+                            var videoEmReproducao by remember {
+                                mutableStateOf<Triple<String, String, String>?>(
+                                    null
+                                )
+                            }
                             exerciciosDoTreino.sortedBy { it.ordem }.forEachIndexed { index, ex ->
                                 val concluido = exerciciosConcluidosSessao[ex.id] == true
                                 val subMatch = remember(ex.observacoes) {
                                     Regex("\\[SUB:([^|\\]]+)\\|?([^\\]]*)\\]").find(ex.observacoes)
                                 }
-                                val nomeSubstituto = subMatch?.groupValues?.getOrNull(1)?.trim().orEmpty()
-                                val videoSubstituto = subMatch?.groupValues?.getOrNull(2)?.trim().orEmpty()
-                                val usandoSubstituto = exerciciosSubstituidosAtivos[ex.id] == true && nomeSubstituto.isNotBlank()
-                                val nomeExibidoAluno = if (usandoSubstituto) nomeSubstituto else ex.nome
-                                val videoExibidoAluno = if (usandoSubstituto && videoSubstituto.isNotBlank()) videoSubstituto else ex.videoUrl
+                                val nomeSubstituto =
+                                    subMatch?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                                val videoSubstituto =
+                                    subMatch?.groupValues?.getOrNull(2)?.trim().orEmpty()
+                                val usandoSubstituto =
+                                    exerciciosSubstituidosAtivos[ex.id] == true && nomeSubstituto.isNotBlank()
+                                val nomeExibidoAluno =
+                                    if (usandoSubstituto) nomeSubstituto else ex.nome
+                                val videoExibidoAluno =
+                                    if (usandoSubstituto && videoSubstituto.isNotBlank()) videoSubstituto else ex.videoUrl
+                                val secEx = remember(ex.observacoes) {
+                                    SubstituicaoExercicio.obterSecundario(ex.observacoes)
+                                }
+                                val descansoExibido = remember(ex.observacoes) {
+                                    SubstituicaoExercicio.descansoDe(ex.observacoes)
+                                }
                                 val obsExibidaAluno = remember(ex.observacoes) {
-                                    ex.observacoes.replace(Regex("\\s*\\[SUB:[^\\]]+\\]"), "").trim().trimEnd('•', ' ')
+                                    SubstituicaoExercicio.restoSemDescanso(ex.observacoes)
                                 }
 
-                                Card(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(bottom = 10.dp),
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors = CardDefaults.cardColors(
-                                        containerColor = if (concluido) Color(0xFF36844A).copy(alpha = 0.14f) else corCartao
-                                    )
-                                ) {
-                                    Row(
+                                if (secEx != null) {
+                                    // CARD AGRUPADO BI-SET / SUPER-SET COM DOIS QUADRADINHOS LADO A LADO
+                                    val ehBiSet = secEx.tipo == "BISET"
+                                    val corBadge =
+                                        if (ehBiSet) Color(0xFF1B8A5A) else Color(0xFFD97706)
+                                    val rotuloBadge = if (ehBiSet) "Bi-set" else "Super-set"
+                                    Card(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(14.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                            .padding(bottom = 12.dp),
+                                        shape = RoundedCornerShape(16.dp),
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = if (concluido) Color(0xFF36844A).copy(
+                                                alpha = 0.14f
+                                            ) else corCartao
+                                        )
                                     ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                if (treinoAtivo) {
-                                                    Checkbox(
-                                                        checked = concluido,
-                                                        onCheckedChange = { marcado ->
-                                                            exerciciosConcluidosSessao[ex.id] = marcado
-                                                            val chave = "concluidos_${tr.id}"
-                                                            val salvos = prefsExecucaoAluno
-                                                                .getStringSet(chave, emptySet())
-                                                                .orEmpty().toMutableSet()
-                                                            if (marcado) salvos.add(ex.id.toString())
-                                                            else salvos.remove(ex.id.toString())
-                                                            prefsExecucaoAluno.edit()
-                                                                .putStringSet(chave, salvos)
-                                                                .apply()
-                                                        }
-                                                    )
+                                        Column(
+                                            modifier = Modifier.padding(14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    if (treinoAtivo) {
+                                                        Checkbox(
+                                                            checked = concluido,
+                                                            onCheckedChange = { marcado ->
+                                                                exerciciosConcluidosSessao[ex.id] =
+                                                                    marcado
+                                                                val chave = "concluidos_${tr.id}"
+                                                                val salvos = prefsExecucaoAluno
+                                                                    .getStringSet(chave, emptySet())
+                                                                    .orEmpty().toMutableSet()
+                                                                if (marcado) salvos.add(ex.id.toString())
+                                                                else salvos.remove(ex.id.toString())
+                                                                prefsExecucaoAluno.edit()
+                                                                    .putStringSet(chave, salvos)
+                                                                    .apply()
+                                                            }
+                                                        )
+                                                    }
+                                                    Surface(
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        color = corBadge
+                                                    ) {
+                                                        Text(
+                                                            text = rotuloBadge,
+                                                            color = Color.White,
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            modifier = Modifier.padding(
+                                                                horizontal = 10.dp,
+                                                                vertical = 4.dp
+                                                            )
+                                                        )
+                                                    }
                                                 }
-                                                Text(
-                                                    text = "${index + 1}. $nomeExibidoAluno",
-                                                    fontSize = 15.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = corTextoPrincipal,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                                IconButton(onClick = { exercicioEditandoCarga = ex }) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.Edit,
-                                                        contentDescription = "Atualizar carga e observações",
-                                                        tint = corDestaque
+                                                if (descansoExibido.isNotBlank()) {
+                                                    Text(
+                                                        text = "⏱ Descanso: $descansoExibido",
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = corTextoSecundario
                                                     )
                                                 }
                                             }
-                                            Text(
-                                                text = "Séries: ${ex.series} × ${ex.repeticoes}",
-                                                fontSize = 13.sp,
-                                                color = corTextoPrincipal
-                                            )
-                                            Text(
-                                                text = "Carga: ${ex.carga.ifBlank { "Não informada" }}",
-                                                fontSize = 12.sp,
-                                                color = corTextoSecundario
-                                            )
-                                            if (nomeSubstituto.isNotBlank()) {
-                                                Spacer(modifier = Modifier.height(6.dp))
-                                                Surface(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .clickable {
-                                                            exerciciosSubstituidosAtivos[ex.id] = !usandoSubstituto
-                                                        },
-                                                    shape = RoundedCornerShape(8.dp),
-                                                    color = corDestaque.copy(alpha = 0.14f)
+                                            if (treinoAtivo) {
+                                                Spacer(modifier = Modifier.height(8.dp))
+                                                OutlinedButton(
+                                                    onClick = { exercicioEmExecucaoSeries = ex },
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    contentPadding = PaddingValues(vertical = 6.dp)
                                                 ) {
                                                     Text(
-                                                        text = if (usandoSubstituto) {
-                                                            "⇄ Voltar para o exercício original (${ex.nome})"
-                                                        } else {
-                                                            "Deseja substituir esse exercício? → $nomeSubstituto"
-                                                        },
-                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                        "▶ Executar séries com timer",
                                                         fontSize = 12.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = corDestaque
+                                                        fontWeight = FontWeight.Bold
                                                     )
                                                 }
                                             }
-                                            if (obsExibidaAluno.isNotBlank()) {
-                                                Spacer(modifier = Modifier.height(4.dp))
+
+                                            // Dois quadradinhos lado a lado (deslizáveis)
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                            ) {
+                                                // Quadrado 1: Exercício Principal
+                                                Surface(
+                                                    modifier = Modifier.width(245.dp),
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    color = corCardSecundario
+                                                ) {
+                                                    Column(
+                                                        modifier = Modifier.padding(12.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        Row(
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(
+                                                                8.dp
+                                                            )
+                                                        ) {
+                                                            if (videoExibidoAluno.isNotBlank()) {
+                                                                val tipoVid = ex.videoTipo.ifBlank {
+                                                                    if (videoExibidoAluno.startsWith(
+                                                                            "/"
+                                                                        )
+                                                                    ) "LOCAL" else "LINK"
+                                                                }
+                                                                CardPreviewVideoExercicio(
+                                                                    tituloExercicio = nomeExibidoAluno,
+                                                                    videoUrl = videoExibidoAluno,
+                                                                    videoTipo = tipoVid,
+                                                                    modifier = Modifier.size(64.dp),
+                                                                    onAbrirPlayer = {
+                                                                        videoEmReproducao = Triple(
+                                                                            nomeExibidoAluno,
+                                                                            videoExibidoAluno,
+                                                                            tipoVid
+                                                                        )
+                                                                    }
+                                                                )
+                                                            }
+                                                            Column(modifier = Modifier.weight(1f)) {
+                                                                Text(
+                                                                    text = "1. $nomeExibidoAluno",
+                                                                    fontSize = 14.sp,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    color = corTextoPrincipal,
+                                                                    maxLines = 2
+                                                                )
+                                                                Text(
+                                                                    text = "${ex.series} séries • ${ex.repeticoes}",
+                                                                    fontSize = 12.sp,
+                                                                    color = corTextoSecundario
+                                                                )
+                                                                Text(
+                                                                    text = "Carga: ${ex.carga.ifBlank { "-" }}",
+                                                                    fontSize = 11.sp,
+                                                                    color = corDestaque,
+                                                                    fontWeight = FontWeight.SemiBold
+                                                                )
+                                                            }
+                                                        }
+                                                        if (obsExibidaAluno.isNotBlank()) {
+                                                            Text(
+                                                                text = "Instruções do professor: $obsExibidaAluno",
+                                                                fontSize = 11.sp,
+                                                                color = corTextoSecundario
+                                                            )
+                                                        }
+                                                        OutlinedButton(
+                                                            onClick = {
+                                                                exercicioEditandoCarga = ex
+                                                            },
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .height(34.dp),
+                                                            contentPadding = PaddingValues(
+                                                                horizontal = 8.dp,
+                                                                vertical = 2.dp
+                                                            )
+                                                        ) {
+                                                            Icon(
+                                                                Icons.Default.Edit,
+                                                                contentDescription = null,
+                                                                modifier = Modifier.size(14.dp)
+                                                            )
+                                                            Spacer(Modifier.width(4.dp))
+                                                            Text(
+                                                                "Atualizar carga",
+                                                                fontSize = 11.sp
+                                                            )
+                                                        }
+                                                    }
+                                                }
+// Quadrado 2: Exercício Conjugado (Bi-set / Super-set)
+                                                Surface(
+                                                    modifier = Modifier.width(245.dp),
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    color = corCardSecundario
+                                                ) {
+                                                    Column(
+                                                        modifier = Modifier.padding(12.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        Row(
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(
+                                                                8.dp
+                                                            )
+                                                        ) {
+                                                            if (secEx.videoUrl.isNotBlank()) {
+                                                                val tipoVid2 =
+                                                                    secEx.videoTipo.ifBlank {
+                                                                        if (secEx.videoUrl.startsWith(
+                                                                                "/"
+                                                                            )
+                                                                        ) "LOCAL" else "LINK"
+                                                                    }
+                                                                CardPreviewVideoExercicio(
+                                                                    tituloExercicio = secEx.nome,
+                                                                    videoUrl = secEx.videoUrl,
+                                                                    videoTipo = tipoVid2,
+                                                                    modifier = Modifier.size(64.dp),
+                                                                    onAbrirPlayer = {
+                                                                        videoEmReproducao = Triple(
+                                                                            secEx.nome,
+                                                                            secEx.videoUrl,
+                                                                            tipoVid2
+                                                                        )
+                                                                    }
+                                                                )
+                                                            }
+                                                            Column(modifier = Modifier.weight(1f)) {
+                                                                Text(
+                                                                    text = "2. ${secEx.nome}",
+                                                                    fontSize = 14.sp,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    color = corTextoPrincipal,
+                                                                    maxLines = 2
+                                                                )
+                                                                Text(
+                                                                    text = "${secEx.series} séries • ${secEx.repeticoes}",
+                                                                    fontSize = 12.sp,
+                                                                    color = corTextoSecundario
+                                                                )
+                                                                Text(
+                                                                    text = "Carga: ${secEx.carga.ifBlank { "-" }}",
+                                                                    fontSize = 11.sp,
+                                                                    color = corDestaque,
+                                                                    fontWeight = FontWeight.SemiBold
+                                                                )
+                                                            }
+                                                        }
+                                                        if (secEx.observacoes.isNotBlank()) {
+                                                            Text(
+                                                                text = "Instruções: ${secEx.observacoes}",
+                                                                fontSize = 11.sp,
+                                                                color = corTextoSecundario
+                                                            )
+                                                        }
+                                                        OutlinedButton(
+                                                            onClick = {
+                                                                exercicioSecundarioEditandoCarga =
+                                                                    ex to secEx
+                                                            },
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .height(34.dp),
+                                                            contentPadding = PaddingValues(
+                                                                horizontal = 8.dp,
+                                                                vertical = 2.dp
+                                                            )
+                                                        ) {
+                                                            Icon(
+                                                                Icons.Default.Edit,
+                                                                contentDescription = null,
+                                                                modifier = Modifier.size(14.dp)
+                                                            )
+                                                            Spacer(Modifier.width(4.dp))
+                                                            Text(
+                                                                "Atualizar carga",
+                                                                fontSize = 11.sp
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+// CARD PADRÃO DE EXERCÍCIO ÚNICO
+                                    Card(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 10.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = if (concluido) Color(0xFF36844A).copy(
+                                                alpha = 0.14f
+                                            ) else corCartao
+                                        )
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(14.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    if (treinoAtivo) {
+                                                        Checkbox(
+                                                            checked = concluido,
+                                                            onCheckedChange = { marcado ->
+                                                                exerciciosConcluidosSessao[ex.id] =
+                                                                    marcado
+                                                                val chave = "concluidos_${tr.id}"
+                                                                val salvos = prefsExecucaoAluno
+                                                                    .getStringSet(chave, emptySet())
+                                                                    .orEmpty().toMutableSet()
+                                                                if (marcado) salvos.add(ex.id.toString())
+                                                                else salvos.remove(ex.id.toString())
+                                                                prefsExecucaoAluno.edit()
+                                                                    .putStringSet(chave, salvos)
+                                                                    .apply()
+                                                            }
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = "${index + 1}. $nomeExibidoAluno",
+                                                        fontSize = 15.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = corTextoPrincipal,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    IconButton(onClick = {
+                                                        exercicioEditandoCarga = ex
+                                                    }) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Edit,
+                                                            contentDescription = "Atualizar carga e observações",
+                                                            tint = corDestaque
+                                                        )
+                                                    }
+                                                }
                                                 Text(
-                                                    text = "Instruções: $obsExibidaAluno",
+                                                    text = "Séries: ${ex.series} × ${ex.repeticoes}",
+                                                    fontSize = 13.sp,
+                                                    color = corTextoPrincipal
+                                                )
+                                                Text(
+                                                    text = "Carga: ${ex.carga.ifBlank { "Não informada" }}",
                                                     fontSize = 12.sp,
                                                     color = corTextoSecundario
                                                 )
-                                            }
-                                        }
-                                        if (videoExibidoAluno.isNotBlank()) {
-                                            val tipoVid = ex.videoTipo.ifBlank { if (videoExibidoAluno.startsWith("/")) "LOCAL" else "LINK" }
-                                            CardPreviewVideoExercicio(
-                                                tituloExercicio = nomeExibidoAluno,
-                                                videoUrl = videoExibidoAluno,
-                                                videoTipo = tipoVid,
-                                                modifier = Modifier
-                                                    .width(102.dp)
-                                                    .height(138.dp),
-                                                onAbrirPlayer = {
-                                                    videoEmReproducao = Triple(nomeExibidoAluno, videoExibidoAluno, tipoVid)
+                                                if (descansoExibido.isNotBlank()) {
+                                                    Text(
+                                                        text = "⏱ Descanso: $descansoExibido",
+                                                        fontSize = 12.sp,
+                                                        color = corDestaque,
+                                                        fontWeight = FontWeight.SemiBold
+                                                    )
                                                 }
-                                            )
+                                                if (nomeSubstituto.isNotBlank()) {
+                                                    Spacer(modifier = Modifier.height(6.dp))
+                                                    Surface(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .clickable {
+                                                                exerciciosSubstituidosAtivos[ex.id] =
+                                                                    !usandoSubstituto
+                                                            },
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        color = corDestaque.copy(alpha = 0.14f)
+                                                    ) {
+                                                        Text(
+                                                            text = if (usandoSubstituto) {
+                                                                "⇄ Voltar para o exercício original (${ex.nome})"
+                                                            } else {
+                                                                "Deseja substituir esse exercício? → $nomeSubstituto"
+                                                            },
+                                                            modifier = Modifier.padding(
+                                                                horizontal = 10.dp,
+                                                                vertical = 6.dp
+                                                            ),
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = corDestaque
+                                                        )
+                                                    }
+                                                }
+                                                if (obsExibidaAluno.isNotBlank()) {
+                                                    Spacer(modifier = Modifier.height(4.dp))
+                                                    Text(
+                                                        text = "Instruções do professor: $obsExibidaAluno",
+                                                        fontSize = 12.sp,
+                                                        color = corTextoSecundario
+                                                    )
+                                                }
+                                            }
+                                            if (videoExibidoAluno.isNotBlank()) {
+                                                val tipoVid = ex.videoTipo.ifBlank {
+                                                    if (videoExibidoAluno.startsWith("/")) "LOCAL" else "LINK"
+                                                }
+                                                CardPreviewVideoExercicio(
+                                                    tituloExercicio = nomeExibidoAluno,
+                                                    videoUrl = videoExibidoAluno,
+                                                    videoTipo = tipoVid,
+                                                    modifier = Modifier
+                                                        .width(102.dp)
+                                                        .height(138.dp),
+                                                    onAbrirPlayer = {
+                                                        videoEmReproducao = Triple(
+                                                            nomeExibidoAluno,
+                                                            videoExibidoAluno,
+                                                            tipoVid
+                                                        )
+                                                    }
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1771,18 +2258,77 @@ fun TelaAreaAluno(
                                 )
                             }
                             exercicioEditandoCarga?.let { exAlvo ->
+                                val obsSemTags =
+                                    SubstituicaoExercicio.obsParaEdicao(exAlvo.observacoes)
+                                val descansoPrescrito =
+                                    SubstituicaoExercicio.descansoDe(exAlvo.observacoes)
+                                val restoSemDescanso =
+                                    SubstituicaoExercicio.restoSemDescanso(exAlvo.observacoes)
+                                val instrucoesProfessor =
+                                    SubstituicaoExercicio.instrucoesDoProfessor(restoSemDescanso)
+                                val obsAlunoInicial =
+                                    SubstituicaoExercicio.obsDoAluno(restoSemDescanso)
+
                                 var cargaNova by remember(exAlvo) {
                                     mutableStateOf(
                                         Regex("[0-9]+([.,][0-9]+)?").find(exAlvo.carga)?.value.orEmpty()
                                     )
                                 }
-                                var obsNova by remember(exAlvo) { mutableStateOf(SubstituicaoExercicio.obsParaEdicao(exAlvo.observacoes)) }
+                                var obsAlunoNova by remember(exAlvo) {
+                                    mutableStateOf(
+                                        obsAlunoInicial
+                                    )
+                                }
+
                                 AlertDialog(
                                     onDismissRequest = { exercicioEditandoCarga = null },
-                                    title = { Text("Registrar carga e execução") },
+                                    title = { Text("Registrar carga e observações") },
                                     text = {
-                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            Text(exAlvo.nome, fontWeight = FontWeight.Bold)
+                                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            Text(
+                                                exAlvo.nome,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 15.sp
+                                            )
+
+                                            if (descansoPrescrito.isNotBlank()) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = corCardSecundario,
+                                                    modifier = Modifier.fillMaxWidth()
+                                                ) {
+                                                    Text(
+                                                        text = "⏱ Descanso prescrito: $descansoPrescrito",
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = corDestaque,
+                                                        modifier = Modifier.padding(10.dp)
+                                                    )
+                                                }
+                                            }
+
+                                            if (instrucoesProfessor.isNotBlank()) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = corCardSecundario,
+                                                    modifier = Modifier.fillMaxWidth()
+                                                ) {
+                                                    Column(modifier = Modifier.padding(10.dp)) {
+                                                        Text(
+                                                            text = "Instruções do professor:",
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = corTextoSecundario
+                                                        )
+                                                        Text(
+                                                            text = instrucoesProfessor,
+                                                            fontSize = 12.sp,
+                                                            color = corTextoPrincipal
+                                                        )
+                                                    }
+                                                }
+                                            }
+
                                             OutlinedTextField(
                                                 value = cargaNova,
                                                 onValueChange = { digitado ->
@@ -1797,9 +2343,10 @@ fun TelaAreaAluno(
                                                 modifier = Modifier.fillMaxWidth()
                                             )
                                             OutlinedTextField(
-                                                value = obsNova,
-                                                onValueChange = { obsNova = it },
-                                                label = { Text("Observações de execução") },
+                                                value = obsAlunoNova,
+                                                onValueChange = { obsAlunoNova = it },
+                                                label = { Text("Suas observações (opcional)") },
+                                                placeholder = { Text("Ex.: Aumentar carga na próxima semana") },
                                                 minLines = 2,
                                                 modifier = Modifier.fillMaxWidth()
                                             )
@@ -1809,11 +2356,18 @@ fun TelaAreaAluno(
                                         TextButton(onClick = {
                                             scope.launch(Dispatchers.IO) {
                                                 val numLimpo = cargaNova.trim().trimEnd(',')
-                                                val cargaFormatada = if (numLimpo.isNotBlank()) "$numLimpo kg" else ""
+                                                val cargaFormatada =
+                                                    if (numLimpo.isNotBlank()) "$numLimpo kg" else ""
+                                                val textoRecomposto =
+                                                    SubstituicaoExercicio.montarObs(
+                                                        descansoPrescrito,
+                                                        instrucoesProfessor,
+                                                        obsAlunoNova
+                                                    )
                                                 val atualizado = exAlvo.copy(
                                                     carga = cargaFormatada,
                                                     observacoes = SubstituicaoExercicio.combinar(
-                                                        obsNova.trim(),
+                                                        textoRecomposto,
                                                         SubstituicaoExercicio.tag(exAlvo.observacoes)
                                                     ).trim()
                                                 )
@@ -1827,24 +2381,12 @@ fun TelaAreaAluno(
                                                         treino = tr,
                                                         exerciciosAtualizados = todosAtualizados
                                                     )
-                                                val prefsHist = context.getSharedPreferences(
-                                                    "fitcare_hist_cargas_$idAluno",
-                                                    android.content.Context.MODE_PRIVATE
-                                                )
-                                                val hojeHist = SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).format(Date())
-                                                val chaveEx = atualizado.nome.trim()
-                                                val atualHist = prefsHist.getString(chaveEx, "").orEmpty()
-                                                val entradas = atualHist.split("|").filter { it.isNotBlank() }.toMutableList()
-                                                val novaEntrada = "$hojeHist:${atualizado.carga.trim()}"
-                                                if (entradas.isEmpty() && exAlvo.carga.isNotBlank() && exAlvo.carga.trim() != atualizado.carga.trim()) {
-                                                    entradas.add("$hojeHist:${exAlvo.carga.trim()}")
-                                                }
-                                                if (entradas.lastOrNull() != novaEntrada) {
-                                                    entradas.add(novaEntrada)
-                                                }
-                                                prefsHist.edit().putString(chaveEx, entradas.joinToString("|")).apply()
-                                                val alunoAtualHist = db.alunoDao().buscarPorIdDireto(idAluno)
-                                                val hojeHistStr = SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).format(Date())
+                                                val alunoAtualHist =
+                                                    db.alunoDao().buscarPorIdDireto(idAluno)
+                                                val hojeHistStr = SimpleDateFormat(
+                                                    "dd/MM/yyyy",
+                                                    Locale("pt", "BR")
+                                                ).format(Date())
                                                 HistoricoCargasAlunoStorage.registrarCarga(
                                                     context = context,
                                                     alunoId = idAluno,
@@ -1853,18 +2395,11 @@ fun TelaAreaAluno(
                                                     data = hojeHistStr,
                                                     alunoFirebaseId = alunoAtualHist?.firebaseId
                                                 )
-                                                if (!alunoAtualHist?.firebaseId.isNullOrBlank()) {
-                                                    HistoricoCargasAlunoStorage.sincronizarDoFirestore(
-                                                        context = context,
-                                                        alunoId = idAluno,
-                                                        alunoFirebaseId = alunoAtualHist?.firebaseId
-                                                    )
-                                                }
                                                 withContext(Dispatchers.Main) {
                                                     exercicioEditandoCarga = null
                                                     Toast.makeText(
                                                         context,
-                                                        "Carga e observação sincronizadas!",
+                                                        "Carga e observação salvas!",
                                                         Toast.LENGTH_SHORT
                                                     ).show()
                                                 }
@@ -1874,6 +2409,159 @@ fun TelaAreaAluno(
                                     dismissButton = {
                                         TextButton(onClick = {
                                             exercicioEditandoCarga = null
+                                        }) { Text("Cancelar") }
+                                    }
+                                )
+                            }
+                            exercicioSecundarioEditandoCarga?.let { (exPai, secAlvo) ->
+                                val descansoSec = secAlvo.descanso.trim()
+                                    .takeIf { it.isNotBlank() && it != "00:00" }.orEmpty()
+                                val instrucoesSec =
+                                    SubstituicaoExercicio.instrucoesDoProfessor(secAlvo.observacoes)
+                                val obsAlunoSecInicial =
+                                    SubstituicaoExercicio.obsDoAluno(secAlvo.observacoes)
+
+                                var cargaSecNova by remember(exPai, secAlvo) {
+                                    mutableStateOf(
+                                        Regex("[0-9]+([.,][0-9]+)?").find(secAlvo.carga)?.value.orEmpty()
+                                    )
+                                }
+                                var obsAlunoSecNova by remember(exPai, secAlvo) {
+                                    mutableStateOf(obsAlunoSecInicial)
+                                }
+
+                                AlertDialog(
+                                    onDismissRequest = { exercicioSecundarioEditandoCarga = null },
+                                    title = { Text("Registrar carga (2º exercício)") },
+                                    text = {
+                                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            Text(
+                                                secAlvo.nome,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 15.sp
+                                            )
+                                            if (descansoSec.isNotBlank()) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = corCardSecundario,
+                                                    modifier = Modifier.fillMaxWidth()
+                                                ) {
+                                                    Text(
+                                                        text = "⏱ Descanso prescrito: $descansoSec",
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = corDestaque,
+                                                        modifier = Modifier.padding(10.dp)
+                                                    )
+                                                }
+                                            }
+                                            if (instrucoesSec.isNotBlank()) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = corCardSecundario,
+                                                    modifier = Modifier.fillMaxWidth()
+                                                ) {
+                                                    Column(modifier = Modifier.padding(10.dp)) {
+                                                        Text(
+                                                            text = "Instruções do professor:",
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = corTextoSecundario
+                                                        )
+                                                        Text(
+                                                            text = instrucoesSec,
+                                                            fontSize = 12.sp,
+                                                            color = corTextoPrincipal
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            OutlinedTextField(
+                                                value = cargaSecNova,
+                                                onValueChange = { digitado ->
+                                                    val norm = digitado.replace(".", ",")
+                                                    if (norm.matches(Regex("^[0-9]*([,][0-9]{0,2})?$"))) {
+                                                        cargaSecNova = norm
+                                                    }
+                                                },
+                                                label = { Text("Carga utilizada (kg) — ex.: 25 ou 12,5") },
+                                                singleLine = true,
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            OutlinedTextField(
+                                                value = obsAlunoSecNova,
+                                                onValueChange = { obsAlunoSecNova = it },
+                                                label = { Text("Suas observações (opcional)") },
+                                                placeholder = { Text("Ex.: Aumentar carga na próxima semana") },
+                                                minLines = 2,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
+                                    },
+                                    confirmButton = {
+                                        TextButton(onClick = {
+                                            scope.launch(Dispatchers.IO) {
+                                                val numLimpo = cargaSecNova.trim().trimEnd(',')
+                                                val cargaFormatada =
+                                                    if (numLimpo.isNotBlank()) "$numLimpo kg" else ""
+                                                val obsSecAtualizada = buildString {
+                                                    if (instrucoesSec.isNotBlank()) append(
+                                                        instrucoesSec
+                                                    )
+                                                    if (obsAlunoSecNova.trim().isNotBlank()) {
+                                                        if (isNotEmpty()) append(" • ")
+                                                        append("${SubstituicaoExercicio.MARCADOR_OBS_ALUNO} ${obsAlunoSecNova.trim()}")
+                                                    }
+                                                }
+                                                val secAtualizado = secAlvo.copy(
+                                                    carga = cargaFormatada,
+                                                    observacoes = obsSecAtualizada
+                                                )
+                                                val paiAtualizado = exPai.copy(
+                                                    observacoes = SubstituicaoExercicio.salvarSecundario(
+                                                        exPai.observacoes,
+                                                        secAtualizado
+                                                    )
+                                                )
+                                                treinoDao.atualizarExercicio(paiAtualizado)
+                                                val todosAtualizados = exerciciosDoTreino.map {
+                                                    if (it.id == paiAtualizado.id) paiAtualizado else it
+                                                }
+                                                FirestoreSyncService(db.usuarioDao(), db)
+                                                    .atualizarExercicioDoAlunoNoFirestore(
+                                                        alunoId = idAluno,
+                                                        treino = tr,
+                                                        exerciciosAtualizados = todosAtualizados
+                                                    )
+                                                val alunoAtualHist =
+                                                    db.alunoDao().buscarPorIdDireto(idAluno)
+                                                val hojeHistStr = SimpleDateFormat(
+                                                    "dd/MM/yyyy",
+                                                    Locale("pt", "BR")
+                                                ).format(Date())
+                                                HistoricoCargasAlunoStorage.registrarCarga(
+                                                    context = context,
+                                                    alunoId = idAluno,
+                                                    nomeExercicio = secAtualizado.nome,
+                                                    carga = secAtualizado.carga,
+                                                    data = hojeHistStr,
+                                                    alunoFirebaseId = alunoAtualHist?.firebaseId
+                                                )
+                                                withContext(Dispatchers.Main) {
+                                                    exercicioSecundarioEditandoCarga = null
+                                                    Toast.makeText(
+                                                        context,
+                                                        "Carga do 2º exercício salva!",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
+                                            }
+                                        }) { Text("Salvar") }
+                                    },
+                                    dismissButton = {
+                                        TextButton(onClick = {
+                                            exercicioSecundarioEditandoCarga = null
                                         }) { Text("Cancelar") }
                                     }
                                 )
@@ -1896,7 +2584,7 @@ fun TelaAreaAluno(
                             }
                             treinosOrdenadosAluno.forEach { treino ->
 
-                            Card(
+                                Card(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(bottom = 10.dp)
@@ -1928,6 +2616,7 @@ fun TelaAreaAluno(
                             }
                         }
                     }
+
                     "ANAMNESES" -> {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2155,6 +2844,7 @@ fun TelaAreaAluno(
                             }
                         }
                     }
+
                     "PERIODIZACAO" -> {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2180,11 +2870,14 @@ fun TelaAreaAluno(
                                 dataInicio = remoto["dataInicio"] as? String ?: "",
                                 dataFim = remoto["dataFim"] as? String ?: ""
                             )
+
                             @Suppress("UNCHECKED_CAST")
-                            val fasesRaw = remoto["fases"] as? List<Map<String, Any?>> ?: emptyList()
+                            val fasesRaw =
+                                remoto["fases"] as? List<Map<String, Any?>> ?: emptyList()
                             val mesosRemotos = mutableListOf<MesocicloEntity>()
                             val microsRemotos = mutableListOf<MicrocicloEntity>()
-                            val sessoesRemotasPorMicro = mutableMapOf<Long, List<SessaoPeriodizacaoEntity>>()
+                            val sessoesRemotasPorMicro =
+                                mutableMapOf<Long, List<SessaoPeriodizacaoEntity>>()
                             var microIdCounter = 1L
 
                             fasesRaw.forEachIndexed { idxMeso, fMap ->
@@ -2201,7 +2894,8 @@ fun TelaAreaAluno(
                                     )
                                 )
                                 @Suppress("UNCHECKED_CAST")
-                                val microsRaw = fMap["microciclos"] as? List<Map<String, Any?>> ?: emptyList()
+                                val microsRaw =
+                                    fMap["microciclos"] as? List<Map<String, Any?>> ?: emptyList()
                                 microsRaw.forEachIndexed { idxMicro, mMap ->
                                     val mId = microIdCounter++
                                     microsRemotos.add(
@@ -2209,17 +2903,24 @@ fun TelaAreaAluno(
                                             id = mId,
                                             mesocicloId = mesoId,
                                             nome = mMap["nome"] as? String ?: "",
-                                            objetivoSemanal = mMap["objetivoSemanal"] as? String ?: "",
+                                            objetivoSemanal = mMap["objetivoSemanal"] as? String
+                                                ?: "",
                                             dataInicio = mMap["dataInicio"] as? String ?: "",
                                             dataFim = mMap["dataFim"] as? String ?: "",
                                             ordem = idxMicro
                                         )
                                     )
                                     @Suppress("UNCHECKED_CAST")
-                                    val sessRaw = mMap["sessoes"] as? List<Map<String, Any?>> ?: emptyList()
+                                    val sessRaw =
+                                        mMap["sessoes"] as? List<Map<String, Any?>> ?: emptyList()
                                     sessoesRemotasPorMicro[mId] = sessRaw.mapIndexed { idxS, sMap ->
                                         val trNome = sMap["treinoNome"] as? String ?: ""
-                                        val trMatch = treinosAluno.firstOrNull { it.nome.equals(trNome, ignoreCase = true) }
+                                        val trMatch = treinosAluno.firstOrNull {
+                                            it.nome.equals(
+                                                trNome,
+                                                ignoreCase = true
+                                            )
+                                        }
                                         SessaoPeriodizacaoEntity(
                                             id = (mId * 100L) + idxS,
                                             microcicloId = mId,
@@ -2270,11 +2971,15 @@ fun TelaAreaAluno(
                                         color = corDestaque
                                     )
                                     mesosRemotos.forEach { meso ->
-                                        val microsDaFase = microsRemotos.filter { it.mesocicloId == meso.id }
+                                        val microsDaFase =
+                                            microsRemotos.filter { it.mesocicloId == meso.id }
                                         Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .background(corCardSecundario, RoundedCornerShape(12.dp))
+                                                .background(
+                                                    corCardSecundario,
+                                                    RoundedCornerShape(12.dp)
+                                                )
                                                 .padding(12.dp),
                                             verticalArrangement = Arrangement.spacedBy(10.dp)
                                         ) {
@@ -2285,8 +2990,10 @@ fun TelaAreaAluno(
                                                 color = corDestaque
                                             )
                                             microsDaFase.forEachIndexed { idxMicro, micro ->
-                                                val corBadge = coresSemanas[idxMicro % coresSemanas.size]
-                                                val sessoesDia = sessoesRemotasPorMicro[micro.id].orEmpty()
+                                                val corBadge =
+                                                    coresSemanas[idxMicro % coresSemanas.size]
+                                                val sessoesDia =
+                                                    sessoesRemotasPorMicro[micro.id].orEmpty()
                                                 Surface(
                                                     modifier = Modifier.fillMaxWidth(),
                                                     shape = RoundedCornerShape(10.dp),
@@ -2304,8 +3011,14 @@ fun TelaAreaAluno(
                                                             Row(verticalAlignment = Alignment.CenterVertically) {
                                                                 Box(
                                                                     modifier = Modifier
-                                                                        .background(corBadge, RoundedCornerShape(6.dp))
-                                                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                                                        .background(
+                                                                            corBadge,
+                                                                            RoundedCornerShape(6.dp)
+                                                                        )
+                                                                        .padding(
+                                                                            horizontal = 8.dp,
+                                                                            vertical = 3.dp
+                                                                        )
                                                                 ) {
                                                                     Text(
                                                                         text = "SEMANA ${idxMicro + 1}",
@@ -2332,28 +3045,39 @@ fun TelaAreaAluno(
                                                         if (sessoesDia.isNotEmpty()) {
                                                             Row(
                                                                 modifier = Modifier.fillMaxWidth(),
-                                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                                horizontalArrangement = Arrangement.spacedBy(
+                                                                    6.dp
+                                                                )
                                                             ) {
                                                                 sessoesDia.forEach { sess ->
-                                                                    val trVinc = treinosAluno.firstOrNull { it.id == sess.treinoId }
+                                                                    val trVinc =
+                                                                        treinosAluno.firstOrNull { it.id == sess.treinoId }
                                                                     Surface(
                                                                         modifier = Modifier
                                                                             .weight(1f)
                                                                             .clickable(enabled = trVinc != null) {
                                                                                 trVinc?.let {
-                                                                                    treinoSelecionadoAlunoId = it.id
-                                                                                    abaAtualAluno = "TREINOS"
+                                                                                    treinoSelecionadoAlunoId =
+                                                                                        it.id
+                                                                                    abaAtualAluno =
+                                                                                        "TREINOS"
                                                                                 }
                                                                             },
                                                                         shape = RoundedCornerShape(8.dp),
-                                                                        color = Color(0xFFFFB300).copy(alpha = 0.22f)
+                                                                        color = Color(0xFFFFB300).copy(
+                                                                            alpha = 0.22f
+                                                                        )
                                                                     ) {
                                                                         Column(
-                                                                            modifier = Modifier.padding(8.dp),
+                                                                            modifier = Modifier.padding(
+                                                                                8.dp
+                                                                            ),
                                                                             horizontalAlignment = Alignment.CenterHorizontally
                                                                         ) {
                                                                             Text(
-                                                                                text = sess.diaSemana.take(3),
+                                                                                text = sess.diaSemana.take(
+                                                                                    3
+                                                                                ),
                                                                                 fontSize = 10.sp,
                                                                                 fontWeight = FontWeight.Bold,
                                                                                 color = corTextoPrincipal
@@ -2666,17 +3390,18 @@ private fun SecaoProgressoCargasAluno(
 ) {
     val context = LocalContext.current
     var abaProgresso by remember { mutableStateOf("GRAFICOS") }
+    var fichaSelecionadaId by remember(idAluno) { mutableStateOf<Long?>(null) }
+    var mostrarSeletorFicha by remember { mutableStateOf(false) }
+    var buscaExercicio by remember { mutableStateOf("") }
     val azulGrafico = Color(0xFF2196F3)
 
-    val prefsHist = remember(idAluno) {
-        context.getSharedPreferences(
-            "fitcare_hist_cargas_$idAluno",
-            android.content.Context.MODE_PRIVATE
-        )
-    }
-
     var historicoPermanente by remember(idAluno) {
-        mutableStateOf(HistoricoCargasAlunoStorage.listarTodosExerciciosComHistorico(context, idAluno))
+        mutableStateOf(
+            HistoricoCargasAlunoStorage.listarTodosExerciciosComHistorico(
+                context,
+                idAluno
+            )
+        )
     }
 
     LaunchedEffect(idAluno) {
@@ -2685,7 +3410,8 @@ private fun SecaoProgressoCargasAluno(
             runCatching { dbLocal.alunoDao().buscarPorIdDireto(idAluno)?.firebaseId }.getOrNull()
         }
         HistoricoCargasAlunoStorage.sincronizarDoFirestore(context, idAluno, fbId)
-        historicoPermanente = HistoricoCargasAlunoStorage.listarTodosExerciciosComHistorico(context, idAluno)
+        historicoPermanente =
+            HistoricoCargasAlunoStorage.listarTodosExerciciosComHistorico(context, idAluno)
     }
 
     val todosExercicios by produceState(
@@ -2706,7 +3432,8 @@ private fun SecaoProgressoCargasAluno(
 
     val seriesPorExercicio = remember(todosExercicios, historicoPermanente) {
         val hojeStr = SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).format(Date())
-        val mapaSeries = linkedMapOf<String, Pair<String, MutableList<Triple<String, String, Float>>>>()
+        val mapaSeries =
+            linkedMapOf<String, Pair<String, MutableList<Triple<String, String, Float>>>>()
 
         historicoPermanente.forEach { (nomeEx, registros) ->
             val pontos = registros.mapNotNull { reg ->
@@ -2731,12 +3458,115 @@ private fun SecaoProgressoCargasAluno(
                     .replace(Regex("[^0-9.]"), "")
                     .toFloatOrNull()
                 if (valAtual != null) {
-                    mapaSeries[chave] = ex.nome to mutableListOf(Triple(hojeStr, ex.carga, valAtual))
+                    mapaSeries[chave] =
+                        ex.nome to mutableListOf(Triple(hojeStr, ex.carga, valAtual))
                 }
             }
         }
 
         mapaSeries.values.toList()
+    }
+
+    val fichaAtual = treinosAluno.firstOrNull { it.id == fichaSelecionadaId }
+    // Filtra pelo ID da ficha (e não pelo nome), evitando misturar fichas homônimas ("Treino A").
+    val nomesExerciciosFicha = remember(todosExercicios, fichaSelecionadaId) {
+        if (fichaSelecionadaId == null) emptySet()
+        else {
+            todosExercicios
+                .filter { (_, ex) -> ex.treinoId == fichaSelecionadaId }
+                .map { (_, ex) -> ex.nome.trim().lowercase(Locale.ROOT) }
+                .toSet()
+        }
+    }
+
+    val seriesFiltradas =
+        remember(seriesPorExercicio, fichaSelecionadaId, nomesExerciciosFicha, buscaExercicio) {
+            val termo = buscaExercicio.trim()
+            var base = seriesPorExercicio
+            if (fichaSelecionadaId != null && termo.isBlank()) {
+                base = base.filter { (nomeEx, _) ->
+                    nomeEx.trim().lowercase(Locale.ROOT) in nomesExerciciosFicha
+                }
+            }
+            if (termo.isBlank()) base
+            else base.filter { (nomeEx, _) -> nomeEx.contains(termo, ignoreCase = true) }
+        }
+
+    Button(
+        onClick = { mostrarSeletorFicha = true },
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Text(
+            text = if (fichaAtual != null) "Ficha: ${fichaAtual.nome}"
+            else "SELECIONE A FICHA PARA VERIFICAR A PROGRESSÃO DE CARGA",
+            fontWeight = FontWeight.Bold,
+            fontSize = 12.sp
+        )
+    }
+
+    if (fichaAtual != null) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Exibindo exercícios da ficha atual.",
+                fontSize = 11.sp,
+                color = corTextoSecundario
+            )
+            TextButton(onClick = {
+                fichaSelecionadaId = null
+                buscaExercicio = ""
+            }) {
+                Text("Ver todos", fontSize = 11.sp)
+            }
+        }
+    }
+
+    Spacer(modifier = Modifier.height(6.dp))
+
+    OutlinedTextField(
+        value = buscaExercicio,
+        onValueChange = { buscaExercicio = it },
+        label = { Text("Buscar exercício (incluindo fichas antigas)...") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth()
+    )
+
+    Spacer(modifier = Modifier.height(10.dp))
+
+    if (mostrarSeletorFicha) {
+        AlertDialog(
+            onDismissRequest = { mostrarSeletorFicha = false },
+            title = { Text("Fichas atuais") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (treinosAluno.isEmpty()) {
+                        Text("Nenhuma ficha ativa disponível.")
+                    } else {
+                        treinosAluno.forEach { tr ->
+                            OutlinedButton(
+                                onClick = {
+                                    fichaSelecionadaId = tr.id
+                                    buscaExercicio = ""
+                                    mostrarSeletorFicha = false
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(tr.nome, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { mostrarSeletorFicha = false }) {
+                    Text("Fechar")
+                }
+            }
+        )
     }
 
     // Seletor de Abas: Gráficos | Planilha
@@ -2783,14 +3613,18 @@ private fun SecaoProgressoCargasAluno(
 
     Spacer(modifier = Modifier.height(14.dp))
 
-    if (seriesPorExercicio.isEmpty()) {
+    if (seriesFiltradas.isEmpty()) {
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = corCartao),
             shape = RoundedCornerShape(14.dp)
         ) {
             Text(
-                text = "Atualize as cargas numéricas nos seus exercícios (ex.: 25 kg) para visualizar seus gráficos e planilha de evolução.",
+                text = if (fichaAtual != null || buscaExercicio.isNotBlank()) {
+                    "Nenhum registro de carga encontrado para este filtro."
+                } else {
+                    "Atualize as cargas numéricas nos seus exercícios (ex.: 25 kg) para visualizar seus gráficos e planilha de evolução."
+                },
                 modifier = Modifier.padding(16.dp),
                 color = corTextoSecundario,
                 fontSize = 13.sp
@@ -2800,7 +3634,7 @@ private fun SecaoProgressoCargasAluno(
     }
 
     if (abaProgresso == "GRAFICOS") {
-        seriesPorExercicio.forEach { (nomeExercicio, pontos) ->
+        seriesFiltradas.forEach { (nomeExercicio, pontos) ->
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2816,7 +3650,7 @@ private fun SecaoProgressoCargasAluno(
                         fontWeight = FontWeight.Bold,
                         color = corTextoPrincipal,
                         modifier = Modifier.fillMaxWidth(),
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                        textAlign = TextAlign.Center
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Row(
@@ -2835,22 +3669,19 @@ private fun SecaoProgressoCargasAluno(
                         Text("Kg", fontSize = 12.sp, color = corTextoSecundario)
                     }
                     Spacer(modifier = Modifier.height(12.dp))
-
                     val valores = pontos.map { it.third }
                     val minVal = ((valores.minOrNull() ?: 0f) - 5f).coerceAtLeast(0f)
                     val maxVal = (valores.maxOrNull() ?: 10f) + 5f
                     val range = (maxVal - minVal).coerceAtLeast(1f)
-
                     androidx.compose.foundation.Canvas(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(140.dp)
                             .padding(horizontal = 12.dp, vertical = 8.dp)
                     ) {
-                        val stepX = if (pontos.size > 1) size.width / (pontos.size - 1) else size.width / 2f
+                        val stepX =
+                            if (pontos.size > 1) size.width / (pontos.size - 1) else size.width / 2f
                         val path = androidx.compose.ui.graphics.Path()
-
-                        // Linhas de grade horizontais
                         for (i in 0..3) {
                             val yGrid = size.height * (i / 3f)
                             drawLine(
@@ -2860,19 +3691,16 @@ private fun SecaoProgressoCargasAluno(
                                 strokeWidth = 1.dp.toPx()
                             )
                         }
-
                         pontos.forEachIndexed { idx, (_, _, valor) ->
                             val x = if (pontos.size > 1) idx * stepX else size.width / 2f
                             val y = size.height - ((valor - minVal) / range) * size.height
                             if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
                         }
-
                         drawPath(
                             path = path,
                             color = azulGrafico,
                             style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.5.dp.toPx())
                         )
-
                         pontos.forEachIndexed { idx, (_, _, valor) ->
                             val x = if (pontos.size > 1) idx * stepX else size.width / 2f
                             val y = size.height - ((valor - minVal) / range) * size.height
@@ -2883,7 +3711,6 @@ private fun SecaoProgressoCargasAluno(
                             )
                         }
                     }
-
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2910,14 +3737,13 @@ private fun SecaoProgressoCargasAluno(
             }
         }
     } else {
-// ABA PLANILHA (Arraste horizontal com datas e badges azuis de carga)
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
             colors = CardDefaults.cardColors(containerColor = corCartao)
         ) {
             Column(modifier = Modifier.padding(14.dp)) {
-                seriesPorExercicio.forEach { (nomeExercicio, pontos) ->
+                seriesFiltradas.forEach { (nomeExercicio, pontos) ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2952,7 +3778,11 @@ private fun SecaoProgressoCargasAluno(
                                             .padding(horizontal = 12.dp, vertical = 4.dp)
                                     ) {
                                         Text(
-                                            text = if (cargaTxt.contains("kg", ignoreCase = true)) cargaTxt else "${cargaTxt}kg",
+                                            text = if (cargaTxt.contains(
+                                                    "kg",
+                                                    ignoreCase = true
+                                                )
+                                            ) cargaTxt else "${cargaTxt}kg",
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.Bold,
                                             color = Color.White
@@ -2993,7 +3823,10 @@ private fun CampoRespostaAnamnese(
 ) {
     val tituloLowerCampo = pergunta.texto.lowercase(Locale.ROOT)
     val tipoEfetivo = when {
-        pergunta.tipoResposta == "TEXTO" && (tituloLowerCampo.contains("frequência") || tituloLowerCampo.contains("frequencia")) -> "CHECKBOX"
+        pergunta.tipoResposta == "TEXTO" && (tituloLowerCampo.contains("frequência") || tituloLowerCampo.contains(
+            "frequencia"
+        )) -> "CHECKBOX"
+
         pergunta.tipoResposta == "TEXTO" && tituloLowerCampo.contains("disponibilidade") -> "CHECKBOX"
         else -> pergunta.tipoResposta
     }
@@ -3013,6 +3846,7 @@ private fun CampoRespostaAnamnese(
                 "3 a 4 vezes por semana",
                 "5 ou mais vezes por semana"
             )
+
             tituloLowerCampo.contains("disponibilidade") -> listOf(
                 "Segunda-feira",
                 "Terça-feira",
@@ -3022,6 +3856,7 @@ private fun CampoRespostaAnamnese(
                 "Sábado",
                 "Domingo"
             )
+
             else -> emptyList()
         }
     }
@@ -3398,6 +4233,7 @@ private fun CampoRespostaAnamnese(
                     )
                 }
             }
+
             "SIM_NAO_TEXTO" -> {
                 val respondeuNao = valor == "Não"
                 val respondeuSim = valor == "Sim" || valor.startsWith("Sim:", ignoreCase = true)
@@ -3411,8 +4247,10 @@ private fun CampoRespostaAnamnese(
                             tituloLowerCampo.contains("limitação") ||
                             tituloLowerCampo.contains("limitacao") ->
                         "Descreva qual(is) lesão(ões) ou limitação(ões)"
+
                     tituloLowerCampo.contains("medicamento") ->
                         "Descreva qual(is) medicamento(s)"
+
                     else -> "Descreva os detalhes"
                 } + if (pergunta.obrigatoria) " *" else ""
 
@@ -3446,6 +4284,7 @@ private fun CampoRespostaAnamnese(
                     )
                 }
             }
+
             else -> {
                 OutlinedTextField(
                     value = valor,
@@ -3453,6 +4292,327 @@ private fun CampoRespostaAnamnese(
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text("Sua resposta") }
                 )
+            }
+        }
+    }
+}
+
+
+@Composable
+private fun DialogoTimerDescanso(
+    titulo: String,
+    segundosIniciais: Int,
+    onFechar: () -> Unit
+) {
+    val context = LocalContext.current
+    var restantes by remember(segundosIniciais) { mutableIntStateOf(segundosIniciais) }
+    var vibrado by remember { mutableStateOf(false) }
+    LaunchedEffect(segundosIniciais) {
+        while (true) {
+            delay(1000L)
+            restantes -= 1
+            if (restantes <= 0 && !vibrado) {
+                vibrado = true
+                runCatching {
+                    val vibrator =
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                            val mgr =
+                                context.getSystemService(android.os.VibratorManager::class.java)
+                            mgr?.defaultVibrator
+                        } else {
+                            @Suppress("DEPRECATION")
+                            context.getSystemService(android.content.Context.VIBRATOR_SERVICE) as? android.os.Vibrator
+                        }
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        vibrator?.vibrate(
+                            android.os.VibrationEffect.createOneShot(
+                                600,
+                                android.os.VibrationEffect.DEFAULT_AMPLITUDE
+                            )
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        vibrator?.vibrate(600)
+                    }
+                }
+            }
+        }
+    }
+    val estourado = restantes < 0
+    val absoluto = kotlin.math.abs(restantes)
+    val mins = absoluto / 60
+    val segs = absoluto % 60
+    val texto = String.format(
+        Locale.ROOT,
+        if (estourado) "-%02d:%02d" else "%02d:%02d",
+        mins,
+        segs
+    )
+    androidx.compose.ui.window.Dialog(onDismissRequest = onFechar) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = if (estourado) Color(0xFF3B0A0A) else Color(0xFF0F1722),
+            tonalElevation = 8.dp
+        ) {
+            Column(
+                modifier = Modifier.padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    IconButton(onClick = onFechar) {
+                        Text(
+                            "✕",
+                            color = Color.White,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                Text(
+                    titulo,
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = texto,
+                    color = if (estourado || restantes == 0) Color(0xFFFF5252) else Color.White,
+                    fontSize = 48.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                if (estourado || restantes == 0) {
+                    Text(
+                        text = if (estourado) "Descanso ultrapassado" else "Descanso concluído",
+                        color = Color(0xFFFF8A80),
+                        fontSize = 13.sp
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DialogoExecucaoSeriesExercicio(
+    exercicio: ExercicioEntity,
+    corCartao: Color,
+    corTextoPrincipal: Color,
+    corTextoSecundario: Color,
+    corDestaque: Color,
+    onIniciarTimer: (String, Int) -> Unit,
+    onFechar: () -> Unit
+) {
+    val totalSeries = parsearNumeroSeries(exercicio.series)
+    val segsDescanso = parsearSegundosDescanso(
+        SubstituicaoExercicio.descansoDe(exercicio.observacoes).ifBlank { exercicio.observacoes }
+    )
+    val concluidas = remember { mutableStateMapOf<Int, Boolean>() }
+    androidx.compose.ui.window.Dialog(onDismissRequest = onFechar) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = corCartao,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(18.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = exercicio.nome,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        color = corTextoPrincipal,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onFechar) {
+                        Text("✕", fontWeight = FontWeight.Bold, color = corTextoSecundario)
+                    }
+                }
+                Text(
+                    text = "${exercicio.series} séries • ${exercicio.repeticoes} • Carga: ${exercicio.carga.ifBlank { "-" }}",
+                    fontSize = 13.sp,
+                    color = corTextoSecundario
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = "Descanso prescrito: ${
+                        String.format(
+                            Locale.ROOT,
+                            "%02d:%02d",
+                            segsDescanso / 60,
+                            segsDescanso % 60
+                        )
+                    }",
+                    fontSize = 12.sp,
+                    color = corDestaque,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                repeat(totalSeries) { idx ->
+                    val n = idx + 1
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Checkbox(
+                            checked = concluidas[n] == true,
+                            onCheckedChange = { concluidas[n] = it }
+                        )
+                        Text(
+                            text = "Série $n",
+                            modifier = Modifier.weight(1f),
+                            color = corTextoPrincipal,
+                            fontWeight = FontWeight.Medium
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                onIniciarTimer(
+                                    "Descanso • ${exercicio.nome} • Série $n",
+                                    segsDescanso
+                                )
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("⏱", fontSize = 16.sp)
+                        }
+                    }
+                    HorizontalDivider(color = corTextoSecundario.copy(alpha = 0.2f))
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+                Button(
+                    onClick = onFechar,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Concluir exercício", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DialogoResumoConclusaoTreino(
+    nomeTreino: String,
+    duracaoSegundos: Long,
+    exerciciosConcluidos: List<String>,
+    progressaoCarga: List<String>,
+    corCartao: Color,
+    corTextoPrincipal: Color,
+    corTextoSecundario: Color,
+    onRegistrarDor: () -> Unit,
+    onFecharSemFinalizar: () -> Unit,
+    onConcluir: () -> Unit
+) {
+    val mins = duracaoSegundos / 60
+    val segs = duracaoSegundos % 60
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = { /* Bloqueado ao tocar fora: use o botão X ou Concluir */ },
+        properties = androidx.compose.ui.window.DialogProperties(
+            dismissOnBackPress = false,
+            dismissOnClickOutside = false
+        )
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = corCartao,
+            tonalElevation = 8.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(20.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Text(
+                        text = "Você finalizou seu treino, parabéns!",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp,
+                        color = corTextoPrincipal,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = onFecharSemFinalizar,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Text(
+                            text = "✕",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = corTextoSecundario
+                        )
+                    }
+                }
+                Text(
+                    text = nomeTreino,
+                    fontSize = 14.sp,
+                    color = corTextoSecundario
+                )
+                Text(
+                    text = "Duração total: ${String.format(Locale.ROOT, "%02d:%02d", mins, segs)}",
+                    fontWeight = FontWeight.SemiBold,
+                    color = corTextoPrincipal
+                )
+                Text(
+                    text = "Exercícios concluídos (${exerciciosConcluidos.size})",
+                    fontWeight = FontWeight.Bold,
+                    color = corTextoPrincipal
+                )
+                if (exerciciosConcluidos.isEmpty()) {
+                    Text(
+                        "Nenhum exercício marcado nesta sessão.",
+                        fontSize = 12.sp,
+                        color = corTextoSecundario
+                    )
+                } else {
+                    exerciciosConcluidos.forEach {
+                        Text("• $it", fontSize = 13.sp, color = corTextoPrincipal)
+                    }
+                }
+                if (progressaoCarga.isNotEmpty()) {
+                    Text(
+                        text = "Progressão de carga",
+                        fontWeight = FontWeight.Bold,
+                        color = corTextoPrincipal
+                    )
+                    progressaoCarga.forEach {
+                        Text("• $it", fontSize = 13.sp, color = Color(0xFF4CAF50))
+                    }
+                }
+                Text(
+                    text = "Sentiu dor ou desconforto? Você pode registrar agora.",
+                    fontSize = 12.sp,
+                    color = corTextoSecundario
+                )
+                OutlinedButton(
+                    onClick = onRegistrarDor,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Registrar dor / desconforto")
+                }
+                Button(
+                    onClick = onConcluir,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Concluir", fontWeight = FontWeight.Bold)
+                }
             }
         }
     }

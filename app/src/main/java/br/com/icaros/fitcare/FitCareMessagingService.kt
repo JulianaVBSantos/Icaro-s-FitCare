@@ -37,7 +37,11 @@ class FitCareMessagingService : FirebaseMessagingService() {
             context = applicationContext,
             titulo = titulo,
             mensagem = corpo,
-            notificacaoId = (System.currentTimeMillis() % Int.MAX_VALUE).toInt()
+            // Se o push traz o id do evento, usa-o como id da notificação: assim o alerta local do
+            // Dashboard e o push do servidor se substituem em vez de aparecerem duplicados.
+            notificacaoId = message.data["notificacaoId"]?.toLongOrNull()
+                ?.let { (it % Int.MAX_VALUE).toInt() }
+                ?: (System.currentTimeMillis() % Int.MAX_VALUE).toInt()
         )
     }
 

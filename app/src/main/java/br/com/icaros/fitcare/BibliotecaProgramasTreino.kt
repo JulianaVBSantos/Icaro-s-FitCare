@@ -2,6 +2,9 @@ package br.com.icaros.fitcare
 
 import androidx.compose.material.icons.filled.MenuBook
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.sync.Mutex
+import br.com.icaros.fitcare.data.RelogioServidor
+import kotlinx.coroutines.sync.withLock
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.awaitFirstDown
 import kotlinx.coroutines.withTimeoutOrNull
@@ -60,6 +63,8 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 
 data class ExercicioFichaModel(
     val nome: String = "",
@@ -87,12 +92,16 @@ data class ProgramaTreinoBiblioteca(
     val pasta: String = "Geral",
     val nome: String,
     val objetivo: String = "",
-    val fichas: List<FichaTreinoModel> = listOf(FichaTreinoModel())
+    val fichas: List<FichaTreinoModel> = listOf(FichaTreinoModel()),
+    /** Carimbo da última edição local/remota (ms). Usado para resolver conflitos na sincronização. */
+    val atualizadoEm: Long = 0L
 )
 
 object BibliotecaProgramasStorage {
     private const val PREFS = "fitcare_biblioteca_programas"
     private const val CHAVE = "programas_json"
+    private const val CHAVE_EXCLUIDOS = "programas_excluidos_json"
+    private val mutexSyncBiblioteca = Mutex()
 
     fun listarTodos(context: Context): List<ProgramaTreinoBiblioteca> {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -133,7 +142,8 @@ object BibliotecaProgramasStorage {
                     pasta = obj.optString("pasta", "Geral").ifBlank { "Geral" },
                     nome = obj.optString("nome"),
                     objetivo = obj.optString("objetivo"),
-                    fichas = fichas.ifEmpty { listOf(FichaTreinoModel()) }
+                    fichas = fichas.ifEmpty { listOf(FichaTreinoModel()) },
+                    atualizadoEm = obj.optLong("atualizadoEm", 0L)
                 )
             }
         } catch (_: Exception) {
@@ -141,11 +151,49 @@ object BibliotecaProgramasStorage {
         }
     }
 
-    fun salvarPrograma(context: Context, programa: ProgramaTreinoBiblioteca) {
+    fun atualizarFichaBibliotecaDeTreinoDoAluno(
+        context: Context,
+        observacoesTreino: String,
+        nomeTreino: String,
+        descricaoTreino: String,
+        exerciciosAtualizados: List<ExercicioFichaModel>
+    ) {
+        val progId = SubstituicaoExercicio.extrairProgramaBibliotecaId(observacoesTreino) ?: return
         val lista = listarTodos(context).toMutableList()
-        val idx = lista.indexOfFirst { it.id == programa.id }
-        if (idx >= 0) lista[idx] = programa else lista.add(0, programa)
+        val idxProg = lista.indexOfFirst { it.id == progId }
+        if (idxProg < 0) return
+        val prog = lista[idxProg]
+        val nomeBaseFicha = nomeTreino.substringBefore(" • ").trim()
+        val idxFicha = prog.fichas.indexOfFirst { f ->
+            f.nome.trim().equals(nomeBaseFicha, ignoreCase = true) ||
+                    nomeTreino.trim().startsWith(f.nome.trim(), ignoreCase = true)
+        }.takeIf { it >= 0 } ?: 0
+
+        val novasFichas = prog.fichas.toMutableList()
+        if (idxFicha in novasFichas.indices) {
+            novasFichas[idxFicha] = novasFichas[idxFicha].copy(
+                nome = nomeBaseFicha.ifBlank { novasFichas[idxFicha].nome },
+                descricao = descricaoTreino.trim(),
+                exercicios = exerciciosAtualizados.ifEmpty { novasFichas[idxFicha].exercicios }
+            )
+            lista[idxProg] = prog.copy(
+                fichas = novasFichas,
+                atualizadoEm = RelogioServidor.agora(context)
+            )
+            persistir(context, lista)
+            dispararSyncBibliotecaBackground(context)
+        }
+    }
+
+    fun salvarPrograma(context: Context, programa: ProgramaTreinoBiblioteca) {
+        val carimbado = programa.copy(atualizadoEm = RelogioServidor.agora(context))
+        val lista = listarTodos(context).toMutableList()
+        val idx = lista.indexOfFirst { it.id == carimbado.id }
+        if (idx >= 0) lista[idx] = carimbado else lista.add(0, carimbado)
         persistir(context, lista)
+        // Se o programa tinha sido excluído antes, a nova gravação cancela a exclusão.
+        val excluidos = lerExcluidos(context)
+        if (excluidos.remove(carimbado.id) != null) salvarExcluidos(context, excluidos)
         dispararSyncBibliotecaBackground(context)
     }
 
@@ -169,7 +217,29 @@ object BibliotecaProgramasStorage {
     fun excluirPrograma(context: Context, id: String) {
         val lista = listarTodos(context).filterNot { it.id == id }
         persistir(context, lista)
+        // Marca a exclusão (tombstone) para que ela chegue ao Firestore e aos outros aparelhos.
+        val excluidos = lerExcluidos(context)
+        excluidos[id] = RelogioServidor.agora(context)
+        salvarExcluidos(context, excluidos)
         dispararSyncBibliotecaBackground(context)
+    }
+
+    private fun lerExcluidos(context: Context): MutableMap<String, Long> {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(CHAVE_EXCLUIDOS, "{}") ?: "{}"
+        val mapa = linkedMapOf<String, Long>()
+        runCatching {
+            val obj = JSONObject(raw)
+            obj.keys().forEach { k -> mapa[k] = obj.optLong(k, 0L) }
+        }
+        return mapa
+    }
+
+    private fun salvarExcluidos(context: Context, mapa: Map<String, Long>) {
+        val obj = JSONObject()
+        mapa.forEach { (k, v) -> obj.put(k, v) }
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(CHAVE_EXCLUIDOS, obj.toString()).apply()
     }
 
     private fun dispararSyncBibliotecaBackground(context: Context) {
@@ -212,6 +282,7 @@ object BibliotecaProgramasStorage {
                 put("pasta", prog.pasta)
                 put("nome", prog.nome)
                 put("objetivo", prog.objetivo)
+                put("atualizadoEm", prog.atualizadoEm)
                 put("fichas", fichasArr)
             })
         }
@@ -239,109 +310,227 @@ object BibliotecaProgramasStorage {
         return digest.joinToString("") { "%02x".format(it) }.take(24)
     }
 
-    suspend fun sincronizarBibliotecaComFirestore(context: Context) {
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
-                    ?: return@runCatching
-                val col = com.google.firebase.firestore.FirebaseFirestore.getInstance()
-                    .collection("usuarios").document(uid).collection("biblioteca_programas")
-                val locais = listarTodos(context)
-                val snap = col.get().await()
-                val remotosMap = snap.documents.associateBy { it.id }
-
-                // Envia locais ausentes ou atualizados
-                for (prog in locais) {
-                    val jsonStr = JSONObject().apply {
-                        put("id", prog.id)
-                        put("pasta", prog.pasta)
-                        put("nome", prog.nome)
-                        put("objetivo", prog.objetivo)
-                        put("assinatura", calcularAssinaturaPrograma(prog))
-                        val fArr = JSONArray()
-                        prog.fichas.forEach { f ->
-                            val eArr = JSONArray()
-                            f.exercicios.forEach { e ->
-                                eArr.put(JSONObject().apply {
-                                    put("nome", e.nome); put("series", e.series); put(
-                                    "repeticoes",
-                                    e.repeticoes
-                                )
-                                    put("carga", e.carga); put(
-                                    "descanso",
-                                    e.descanso
-                                ); put("observacoes", e.observacoes)
-                                    put("videoTipo", e.videoTipo); put("videoUrl", e.videoUrl); put(
-                                    "videoNome",
-                                    e.videoNome
-                                )
-                                })
-                            }
-                            fArr.put(JSONObject().apply {
-                                put("id", f.id); put("letra", f.letra); put("nome", f.nome)
-                                put("descricao", f.descricao); put(
-                                "observacoes",
-                                f.observacoes
-                            ); put("exercicios", eArr)
-                            })
-                        }
-                        put("fichas", fArr)
-                    }.toString()
-                    col.document(prog.id).set(mapOf("payloadJson" to jsonStr)).await()
+    private fun programaParaPayload(prog: ProgramaTreinoBiblioteca, ts: Long): String =
+        JSONObject().apply {
+            put("id", prog.id)
+            put("pasta", prog.pasta)
+            put("nome", prog.nome)
+            put("objetivo", prog.objetivo)
+            put("assinatura", calcularAssinaturaPrograma(prog))
+            put("atualizadoEm", ts)
+            val fArr = JSONArray()
+            prog.fichas.forEach { f ->
+                val eArr = JSONArray()
+                f.exercicios.forEach { e ->
+                    eArr.put(JSONObject().apply {
+                        put("nome", e.nome)
+                        put("series", e.series)
+                        put("repeticoes", e.repeticoes)
+                        put("carga", e.carga)
+                        put("descanso", e.descanso)
+                        put("observacoes", e.observacoes)
+                        put("videoTipo", e.videoTipo)
+                        put("videoUrl", e.videoUrl)
+                        put("videoNome", e.videoNome)
+                    })
                 }
+                fArr.put(JSONObject().apply {
+                    put("id", f.id)
+                    put("letra", f.letra)
+                    put("nome", f.nome)
+                    put("descricao", f.descricao)
+                    put("observacoes", f.observacoes)
+                    put("exercicios", eArr)
+                })
+            }
+            put("fichas", fArr)
+        }.toString()
 
-                // Baixa remotos novos ou atualizados
-                val locaisMap = locais.associateBy { it.id }.toMutableMap()
-                var mudouLocal = false
-                for ((docId, doc) in remotosMap) {
-                    val payload = doc.getString("payloadJson") ?: continue
-                    val obj = JSONObject(payload)
-                    val assinaturaRemota = obj.optString("assinatura")
-                    val localExistente = locaisMap[docId]
-                    val assinaturaLocal = localExistente?.let { calcularAssinaturaPrograma(it) }
+    private fun programaDePayload(id: String, payload: String, ts: Long): ProgramaTreinoBiblioteca {
+        val obj = JSONObject(payload)
+        val fArr = obj.optJSONArray("fichas") ?: JSONArray()
+        val fichas = (0 until fArr.length()).mapNotNull { j ->
+            val fObj = fArr.optJSONObject(j) ?: return@mapNotNull null
+            val eArr = fObj.optJSONArray("exercicios") ?: JSONArray()
+            val exs = (0 until eArr.length()).mapNotNull { k ->
+                val eObj = eArr.optJSONObject(k) ?: return@mapNotNull null
+                ExercicioFichaModel(
+                    nome = eObj.optString("nome"),
+                    series = eObj.optString("series", "3"),
+                    repeticoes = eObj.optString("repeticoes", "12"),
+                    carga = eObj.optString("carga"),
+                    descanso = eObj.optString("descanso", "01:00"),
+                    observacoes = eObj.optString("observacoes"),
+                    videoTipo = eObj.optString("videoTipo"),
+                    videoUrl = eObj.optString("videoUrl"),
+                    videoNome = eObj.optString("videoNome")
+                )
+            }
+            FichaTreinoModel(
+                id = fObj.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+                letra = fObj.optString("letra", "A"),
+                nome = fObj.optString("nome", "Treino A"),
+                descricao = fObj.optString("descricao"),
+                observacoes = fObj.optString("observacoes"),
+                exercicios = exs.ifEmpty { listOf(ExercicioFichaModel()) }
+            )
+        }
+        return ProgramaTreinoBiblioteca(
+            id = id,
+            pasta = obj.optString("pasta", "Geral").ifBlank { "Geral" },
+            nome = obj.optString("nome"),
+            objetivo = obj.optString("objetivo"),
+            fichas = fichas.ifEmpty { listOf(FichaTreinoModel()) },
+            atualizadoEm = ts
+        )
+    }
 
-                    if (localExistente == null || (assinaturaRemota.isNotBlank() && assinaturaRemota != assinaturaLocal)) {
-                        val fArr = obj.optJSONArray("fichas") ?: JSONArray()
-                        val fichas = (0 until fArr.length()).mapNotNull { j ->
-                            val fObj = fArr.optJSONObject(j) ?: return@mapNotNull null
-                            val eArr = fObj.optJSONArray("exercicios") ?: JSONArray()
-                            val exs = (0 until eArr.length()).mapNotNull { k ->
-                                val eObj = eArr.optJSONObject(k) ?: return@mapNotNull null
-                                ExercicioFichaModel(
-                                    nome = eObj.optString("nome"),
-                                    series = eObj.optString("series", "3"),
-                                    repeticoes = eObj.optString("repeticoes", "12"),
-                                    carga = eObj.optString("carga"),
-                                    descanso = eObj.optString("descanso", "01:00"),
-                                    observacoes = eObj.optString("observacoes"),
-                                    videoTipo = eObj.optString("videoTipo"),
-                                    videoUrl = eObj.optString("videoUrl"),
-                                    videoNome = eObj.optString("videoNome")
-                                )
-                            }
-                            FichaTreinoModel(
-                                id = fObj.optString("id"),
-                                letra = fObj.optString("letra", "A"),
-                                nome = fObj.optString("nome", "Treino A"),
-                                descricao = fObj.optString("descricao"),
-                                observacoes = fObj.optString("observacoes"),
-                                exercicios = exs.ifEmpty { listOf(ExercicioFichaModel()) }
+    /**
+     * Sincroniza a Biblioteca de Programas com o Firestore resolvendo conflitos por programa:
+     *  - vence a versão com maior `atualizadoEm` (edição mais recente);
+     *  - exclusões são propagadas por "tombstone" (campo `excluido`), em vez de reaparecerem;
+     *  - nunca sobrescreve o remoto com uma versão local mais antiga;
+     *  - só grava no armazenamento local o que o sync alterou (não pisa em edição feita durante o sync).
+     * Retorna true somente se a sincronização terminou sem erro.
+     */
+    suspend fun sincronizarBibliotecaComFirestore(context: Context): Boolean =
+        mutexSyncBiblioteca.withLock {
+            withContext(Dispatchers.IO) {
+                try {
+                    val uid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
+                        ?: return@withContext false
+                    val col = com.google.firebase.firestore.FirebaseFirestore.getInstance()
+                        .collection("usuarios").document(uid).collection("biblioteca_programas")
+
+                    // Corrige o relógio pelo servidor antes de comparar carimbos.
+                    RelogioServidor.sincronizar(context)
+                    val remotos = col.get().await().documents.associateBy { it.id }
+                    val locaisIniciais = listarTodos(context).associateBy { it.id }
+                    val tombstones = lerExcluidos(context)
+                    val agora = RelogioServidor.agora(context)
+
+                    val baixados = linkedMapOf<String, ProgramaTreinoBiblioteca>()
+                    val removidos = mutableSetOf<String>()
+                    val carimbados = mutableMapOf<String, Long>()
+                    var mudouTombstones = false
+
+                    suspend fun enviar(prog: ProgramaTreinoBiblioteca) {
+                        val ts = if (prog.atualizadoEm > 0L) prog.atualizadoEm else agora
+                        if (prog.atualizadoEm <= 0L) carimbados[prog.id] = ts
+                        col.document(prog.id).set(
+                            mapOf(
+                                "payloadJson" to programaParaPayload(prog, ts),
+                                "atualizadoEm" to ts,
+                                "excluido" to false
                             )
-                        }
-                        locaisMap[docId] = ProgramaTreinoBiblioteca(
-                            id = docId,
-                            pasta = obj.optString("pasta", "Geral"),
-                            nome = obj.optString("nome"),
-                            objetivo = obj.optString("objetivo"),
-                            fichas = fichas.ifEmpty { listOf(FichaTreinoModel()) }
-                        )
-                        mudouLocal = true
+                        ).await()
                     }
+
+                    val todosIds = linkedSetOf<String>().apply {
+                        addAll(locaisIniciais.keys); addAll(remotos.keys); addAll(tombstones.keys)
+                    }
+
+                    for (id in todosIds) {
+                        val local = locaisIniciais[id]
+                        val doc = remotos[id]
+                        val remotoExcluido = doc?.getBoolean("excluido") == true
+                        val payloadRemoto = doc?.getString("payloadJson").orEmpty()
+                        val remotoVivo = doc != null && !remotoExcluido && payloadRemoto.isNotBlank()
+                        val tsRemoto = doc?.getLong("atualizadoEm")
+                            ?: runCatching { JSONObject(payloadRemoto).optLong("atualizadoEm", 0L) }
+                                .getOrDefault(0L)
+                        val tsExclusao = tombstones[id]
+
+                        // 1) Exclusão feita neste aparelho
+                        if (tsExclusao != null) {
+                            if (remotoVivo && tsRemoto > tsExclusao) {
+                                // Editado em outro aparelho depois da exclusão: restaura.
+                                tombstones.remove(id); mudouTombstones = true
+                                baixados[id] = programaDePayload(id, payloadRemoto, tsRemoto)
+                            } else if (!remotoExcluido || tsRemoto < tsExclusao) {
+                                col.document(id).set(
+                                    mapOf(
+                                        "excluido" to true,
+                                        "atualizadoEm" to tsExclusao,
+                                        "payloadJson" to ""
+                                    )
+                                ).await()
+                            }
+                            continue
+                        }
+
+                        // 2) Excluído em outro aparelho
+                        if (remotoExcluido) {
+                            if (local != null) {
+                                if (local.atualizadoEm > tsRemoto) enviar(local) else removidos.add(id)
+                            }
+                            continue
+                        }
+
+                        // 3) Existe só aqui / só na nuvem
+                        if (local != null && !remotoVivo) { enviar(local); continue }
+                        if (local == null) {
+                            if (remotoVivo) baixados[id] = programaDePayload(id, payloadRemoto, tsRemoto)
+                            continue
+                        }
+
+                        // 4) Existe nos dois lados: vence o mais recente
+                        when {
+                            local.atualizadoEm > tsRemoto -> enviar(local)
+                            local.atualizadoEm < tsRemoto ->
+                                baixados[id] = programaDePayload(id, payloadRemoto, tsRemoto)
+                            else -> {
+                                // Mesmo carimbo (ex.: dados antigos sem carimbo): confere o conteúdo.
+                                val assRemota = runCatching { JSONObject(payloadRemoto).optString("assinatura") }
+                                    .getOrDefault("")
+                                if (assRemota.isNotBlank() && assRemota != calcularAssinaturaPrograma(local)) {
+                                    enviar(local)
+                                }
+                            }
+                        }
+                    }
+
+                    // Aplica no armazenamento local apenas o que o sync decidiu alterar,
+                    // sobre a lista ATUAL (preserva edições feitas enquanto o sync rodava).
+                    if (baixados.isNotEmpty() || removidos.isNotEmpty() || carimbados.isNotEmpty()) {
+                        val atual = listarTodos(context).toMutableList()
+                        var mudou = false
+                        for ((id, prog) in baixados) {
+                            val i = atual.indexOfFirst { it.id == id }
+                            val baseTs = locaisIniciais[id]?.atualizadoEm
+                            if (i >= 0) {
+                                if (baseTs != null && atual[i].atualizadoEm != baseTs) continue
+                                atual[i] = prog
+                            } else {
+                                if (baseTs != null) continue // apagado durante o sync
+                                atual.add(prog)
+                            }
+                            mudou = true
+                        }
+                        for (id in removidos) {
+                            val i = atual.indexOfFirst { it.id == id }
+                            if (i >= 0 && atual[i].atualizadoEm == locaisIniciais[id]?.atualizadoEm) {
+                                atual.removeAt(i); mudou = true
+                            }
+                        }
+                        for ((id, ts) in carimbados) {
+                            val i = atual.indexOfFirst { it.id == id }
+                            if (i >= 0 && atual[i].atualizadoEm == 0L) {
+                                atual[i] = atual[i].copy(atualizadoEm = ts); mudou = true
+                            }
+                        }
+                        if (mudou) persistir(context, atual)
+                    }
+                    if (mudouTombstones) salvarExcluidos(context, tombstones)
+                    true
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.e("BibliotecaSync", "Erro ao sincronizar biblioteca de programas.", e)
+                    false
                 }
-                if (mudouLocal) persistir(context, locaisMap.values.toList())
             }
         }
-    }
 
     suspend fun excluirProgramaCompletoComAlunos(
         context: Context,
@@ -387,8 +576,16 @@ object BibliotecaProgramasStorage {
             val uidProf = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
             if (!uidProf.isNullOrBlank()) {
                 runCatching {
+                    // Mantém o documento como "excluído" para que os outros aparelhos removam o programa.
                     firestore.collection("usuarios").document(uidProf)
-                        .collection("biblioteca_programas").document(programa.id).delete().await()
+                        .collection("biblioteca_programas").document(programa.id)
+                        .set(
+                            mapOf(
+                                "excluido" to true,
+                                "atualizadoEm" to RelogioServidor.agora(context),
+                                "payloadJson" to ""
+                            )
+                        ).await()
                 }
             }
             val fbIds = mutableSetOf<String>()
@@ -440,7 +637,7 @@ object BibliotecaProgramasStorage {
 
         var processados = 0
         var ignoradosSemMudanca = 0
-        val treinosAntigosParaRemover = mutableListOf<TreinoEntity>()
+        val treinosExcedentesParaRemover = mutableListOf<TreinoEntity>()
 
         for (alunoId in alunosIds) {
             val treinosExistentesAluno = treinoRepository.listarTreinosDoAluno(alunoId).first()
@@ -462,8 +659,10 @@ object BibliotecaProgramasStorage {
                 ignoradosSemMudanca++
                 continue
             }
-            treinosAntigosParaRemover.addAll(treinosDoMesmoPrograma)
+
+            val usadosIds = mutableSetOf<Long>()
             val totalFichas = programa.fichas.size
+
             for (ficha in programa.fichas) {
                 val tituloFicha = if (ficha.nome.contains(programa.nome, ignoreCase = true)) {
                     ficha.nome.trim()
@@ -479,27 +678,47 @@ object BibliotecaProgramasStorage {
                     if (isNotEmpty()) append(" ")
                     append("$tagBib $tagHash")
                 }
-                val idTreino = treinoRepository.inserirTreino(
-                    TreinoEntity(
-                        alunoId = alunoId,
-                        nome = tituloFicha,
-                        descricao = ficha.descricao.ifBlank { programa.objetivo },
-                        dataInicio = dataInicio,
-                        dataFim = dataFim,
-                        observacoes = obsComMeta
+
+                val treinoCorrespondente = treinosDoMesmoPrograma.firstOrNull { t ->
+                    t.id !in usadosIds && (
+                            t.nome.equals(tituloFicha, ignoreCase = true) ||
+                                    t.nome.startsWith(ficha.nome.trim(), ignoreCase = true)
+                            )
+                }
+
+                val idTreinoAlvo = if (treinoCorrespondente != null) {
+                    usadosIds.add(treinoCorrespondente.id)
+                    treinoRepository.atualizarTreino(
+                        treinoCorrespondente.copy(
+                            nome = tituloFicha,
+                            descricao = ficha.descricao.ifBlank { programa.objetivo },
+                            dataInicio = dataInicio,
+                            dataFim = dataFim,
+                            observacoes = obsComMeta
+                        )
                     )
-                )
+                    treinoDao.excluirExerciciosDoTreino(treinoCorrespondente.id)
+                    treinoCorrespondente.id
+                } else {
+                    val novoId = treinoRepository.inserirTreino(
+                        TreinoEntity(
+                            alunoId = alunoId,
+                            nome = tituloFicha,
+                            descricao = ficha.descricao.ifBlank { programa.objetivo },
+                            dataInicio = dataInicio,
+                            dataFim = dataFim,
+                            observacoes = obsComMeta
+                        )
+                    )
+                    usadosIds.add(novoId)
+                    novoId
+                }
+
                 ficha.exercicios.filter { it.nome.isNotBlank() }.forEachIndexed { idx, ex ->
-                    val obsEx = buildString {
-                        if (ex.descanso.isNotBlank()) append("Descanso: ${ex.descanso}")
-                        if (ex.observacoes.isNotBlank()) {
-                            if (isNotEmpty()) append(" • ")
-                            append(ex.observacoes)
-                        }
-                    }
+                    val obsEx = SubstituicaoExercicio.montarObs(ex.descanso, ex.observacoes)
                     treinoRepository.inserirExercicio(
                         ExercicioEntity(
-                            treinoId = idTreino,
+                            treinoId = idTreinoAlvo,
                             nome = ex.nome.trim(),
                             series = ex.series.trim().ifBlank { "3" },
                             repeticoes = ex.repeticoes.trim().ifBlank { "12" },
@@ -513,6 +732,11 @@ object BibliotecaProgramasStorage {
                     )
                 }
             }
+
+            treinosExcedentesParaRemover.addAll(
+                treinosDoMesmoPrograma.filter { it.id !in usadosIds }
+            )
+
             val eventoExistente = eventoStorage.listarPorAluno(alunoId).firstOrNull {
                 it.tipo.equals("Treino", ignoreCase = true) && it.contatoAcao.contains(
                     tagBib,
@@ -534,19 +758,18 @@ object BibliotecaProgramasStorage {
             )
             processados++
         }
+
         if (processados > 0) {
             val sync = FirestoreSyncService(db.usuarioDao(), db)
-            val syncOk = withContext(Dispatchers.IO) {
-                runCatching { sync.sincronizarTreinos() }.getOrDefault(false)
-            }
-            for (antigo in treinosAntigosParaRemover) {
+            for (excedente in treinosExcedentesParaRemover) {
                 runCatching {
-                    treinoDao.excluirExerciciosDoTreino(antigo.id)
-                    treinoDao.excluirTreino(antigo)
-                    if (syncOk) {
-                        withContext(Dispatchers.IO) { sync.excluirTreinoRemoto(antigo) }
-                    }
+                    treinoDao.excluirExerciciosDoTreino(excedente.id)
+                    treinoDao.excluirTreino(excedente)
+                    withContext(Dispatchers.IO) { sync.excluirTreinoRemotoPorId(excedente) }
                 }
+            }
+            withContext(Dispatchers.IO) {
+                runCatching { sync.sincronizarTreinos() }
             }
         }
         return processados to ignoradosSemMudanca
@@ -582,9 +805,21 @@ fun TelaBibliotecaProgramasTreino(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var programas by remember { mutableStateOf(BibliotecaProgramasStorage.listarTodos(context)) }
-    LaunchedEffect(Unit) {
-        BibliotecaProgramasStorage.sincronizarBibliotecaComFirestore(context)
+    var statusSyncBib by remember { mutableStateOf("Sincronizando com a nuvem...") }
+    var syncBibEmAndamento by remember { mutableStateOf(true) }
+    var tentativaSyncBib by remember { mutableIntStateOf(0) }
+    LaunchedEffect(tentativaSyncBib) {
+        syncBibEmAndamento = true
+        statusSyncBib = "Sincronizando com a nuvem..."
+        val ok = BibliotecaProgramasStorage.sincronizarBibliotecaComFirestore(context)
         programas = BibliotecaProgramasStorage.listarTodos(context)
+        statusSyncBib = if (ok) {
+            "Sincronizado com a nuvem às " +
+                    SimpleDateFormat("HH:mm", Locale("pt", "BR")).format(Date())
+        } else {
+            "Falha na sincronização. Toque para tentar novamente."
+        }
+        syncBibEmAndamento = false
     }
     var pastaSelecionada by remember { mutableStateOf("Todas") }
     var busca by remember { mutableStateOf("") }
@@ -1099,6 +1334,16 @@ fun TelaBibliotecaProgramasTreino(
                 }
             }
         }
+        // Rodapé: status da sincronização da biblioteca
+        Text(
+            text = statusSyncBib,
+            fontSize = 11.sp,
+            color = if (statusSyncBib.startsWith("Falha")) Color(0xFFD32F2F) else Color.Gray,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = !syncBibEmAndamento) { tentativaSyncBib++ }
+                .padding(horizontal = 18.dp, vertical = 8.dp)
+        )
     }
 // Diálogo Clonar para Outra Pasta da Biblioteca
     programaParaClonarPasta?.let { progAlvo ->
@@ -1367,6 +1612,8 @@ private fun TelaEditarFichaPrograma(
     }
     var menuOpcoesIndex by remember { mutableIntStateOf(-1) }
     var indiceSubstituindoExercicio by remember { mutableIntStateOf(-1) }
+    var modoVinculoAtual by remember { mutableStateOf(ModoVinculoExercicio.SUBSTITUIR) }
+
     var indiceSelecionandoUnico by remember { mutableIntStateOf(-1) }
 
     var mostrarReplicador by remember { mutableStateOf(false) }
@@ -1443,19 +1690,14 @@ private fun TelaEditarFichaPrograma(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(Modifier.width(4.dp))
-                    Text("+ Catálogo (Vários)", fontSize = 11.sp)
+                    Text("Catálogo (Vários)", fontSize = 11.sp)
                 }
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "Arraste o ícone ≡ para reordenar • ••• para substituir ou excluir • ⌄ para séries, reps, carga e descanso.",
-                    fontSize = 11.sp,
-                    color = Color.Gray,
-                    modifier = Modifier.weight(1f)
-                )
+                Spacer(modifier = Modifier.weight(1f))
                 val algumFechado = exercicios.indices.any { exerciciosExpandidos[it] != true }
                 TextButton(
                     onClick = {
@@ -1509,6 +1751,8 @@ private fun TelaEditarFichaPrograma(
                         CabecalhoBlocoExercicio(
                             nome = ex.nome,
                             substituto = substitutoAtual,
+                            biSet = SubstituicaoExercicio.nomeBiSet(ex.observacoes),
+                            superSet = SubstituicaoExercicio.nomeSuperSet(ex.observacoes),
                             arrastando = estaArrastando,
                             expandido = expandido,
                             erroNome = ex.nome.isBlank() && camposFaltando.isNotEmpty(),
@@ -1534,10 +1778,31 @@ private fun TelaEditarFichaPrograma(
                             onAbrirMenu = { menuOpcoesIndex = index },
                             onFecharMenu = { menuOpcoesIndex = -1 },
                             onClickNome = { indiceSelecionandoUnico = index },
-                            onSubstituir = { indiceSubstituindoExercicio = index },
+                            onSubstituir = {
+                                modoVinculoAtual = ModoVinculoExercicio.SUBSTITUIR
+                                indiceSubstituindoExercicio = index
+                            },
                             onRemoverSubstituicao = {
                                 exercicios[index] = ex.copy(
                                     observacoes = SubstituicaoExercicio.remover(ex.observacoes)
+                                )
+                            },
+                            onBiSet = {
+                                modoVinculoAtual = ModoVinculoExercicio.BI_SET
+                                indiceSubstituindoExercicio = index
+                            },
+                            onRemoverBiSet = {
+                                exercicios[index] = ex.copy(
+                                    observacoes = SubstituicaoExercicio.removerBiSet(ex.observacoes)
+                                )
+                            },
+                            onSuperSet = {
+                                modoVinculoAtual = ModoVinculoExercicio.SUPER_SET
+                                indiceSubstituindoExercicio = index
+                            },
+                            onRemoverSuperSet = {
+                                exercicios[index] = ex.copy(
+                                    observacoes = SubstituicaoExercicio.removerSuperSet(ex.observacoes)
                                 )
                             },
                             onExcluir = {
@@ -1551,66 +1816,261 @@ private fun TelaEditarFichaPrograma(
                             onAlternarExpandir = { exerciciosExpandidos[index] = !expandido }
                         )
                         if (expandido) {
-                            HorizontalDivider()
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                OutlinedTextField(
-                                    value = ex.series,
-                                    onValueChange = { exercicios[index] = ex.copy(series = it) },
-                                    label = { Text("Séries *", fontSize = 10.sp) },
-                                    isError = ex.series.isBlank() && camposFaltando.isNotEmpty(),
-                                    singleLine = true,
-                                    modifier = Modifier.weight(0.9f)
-                                )
-                                OutlinedTextField(
-                                    value = ex.repeticoes,
-                                    onValueChange = {
-                                        exercicios[index] = ex.copy(repeticoes = it)
-                                    },
-                                    label = { Text("Reps *", fontSize = 10.sp) },
-                                    isError = ex.repeticoes.isBlank() && camposFaltando.isNotEmpty(),
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                OutlinedTextField(
-                                    value = ex.carga,
-                                    onValueChange = { exercicios[index] = ex.copy(carga = it) },
-                                    label = { Text("Carga", fontSize = 10.sp) },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                OutlinedTextField(
-                                    value = ex.descanso,
-                                    onValueChange = { exercicios[index] = ex.copy(descanso = it) },
-                                    label = { Text("Descanso", fontSize = 10.sp) },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1.1f)
-                                )
+                            val secundario = SubstituicaoExercicio.obterSecundario(ex.observacoes)
+                            val corDestaqueEditor = Color(0xFF2878B9)
+                            val corCardSecundarioEditor = if (temaEscuroAtivoState) {
+                                Color(0xFF1E2D3D)
+                            } else {
+                                Color(0xFFF0F6FC)
                             }
-                            OutlinedTextField(
-                                value = ex.nome,
-                                onValueChange = { exercicios[index] = ex.copy(nome = it) },
-                                label = { Text("Nome do exercício *") },
-                                isError = ex.nome.isBlank() && camposFaltando.isNotEmpty(),
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = SubstituicaoExercicio.obsParaEdicao(ex.observacoes),
-                                onValueChange = { novoTexto ->
-                                    exercicios[index] = ex.copy(
-                                        observacoes = SubstituicaoExercicio.combinar(
-                                            novoTexto,
-                                            SubstituicaoExercicio.tag(ex.observacoes)
+
+                            @Composable
+                            fun CardPrincipalEditor(modifier: Modifier = Modifier) {
+                                Column(
+                                    modifier = modifier,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (secundario != null) {
+                                        Text(
+                                            text = "1º Exercício (Principal)",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = corDestaqueEditor
                                         )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        OutlinedTextField(
+                                            value = ex.series,
+                                            onValueChange = {
+                                                exercicios[index] = ex.copy(series = it)
+                                            },
+                                            label = { Text("Séries", fontSize = 11.sp) },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(0.85f)
+                                        )
+                                        OutlinedTextField(
+                                            value = ex.repeticoes,
+                                            onValueChange = {
+                                                exercicios[index] = ex.copy(repeticoes = it)
+                                            },
+                                            label = { Text("Reps", fontSize = 11.sp) },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1.1f)
+                                        )
+                                        OutlinedTextField(
+                                            value = ex.carga,
+                                            onValueChange = {
+                                                exercicios[index] = ex.copy(carga = it)
+                                            },
+                                            label = { Text("Carga", fontSize = 11.sp) },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(0.95f)
+                                        )
+                                        CampoDescansoFormatado(
+                                            valor = ex.descanso,
+                                            onValorChange = {
+                                                exercicios[index] = ex.copy(descanso = it)
+                                            },
+                                            modifier = Modifier.weight(1.15f)
+                                        )
+                                    }
+                                    OutlinedTextField(
+                                        value = ex.nome,
+                                        onValueChange = { exercicios[index] = ex.copy(nome = it) },
+                                        label = { Text("Nome do exercício") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
                                     )
-                                },
-                                label = { Text("Observações da atividade") },
-                                minLines = 2,
-                                modifier = Modifier.fillMaxWidth()
-                            )
+                                    OutlinedTextField(
+                                        value = SubstituicaoExercicio.obsParaEdicao(ex.observacoes),
+                                        onValueChange = { novaObs ->
+                                            val tagAtual = SubstituicaoExercicio.tag(ex.observacoes)
+                                            exercicios[index] = ex.copy(
+                                                observacoes = SubstituicaoExercicio.combinar(
+                                                    novaObs,
+                                                    tagAtual
+                                                )
+                                            )
+                                        },
+                                        label = { Text("Observações / instruções") },
+                                        minLines = 2,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = ex.videoUrl,
+                                        onValueChange = { url ->
+                                            exercicios[index] = ex.copy(
+                                                videoUrl = url,
+                                                videoTipo = if (url.isBlank()) "" else if (url.startsWith(
+                                                        "/"
+                                                    )
+                                                ) "LOCAL" else "LINK"
+                                            )
+                                        },
+                                        label = { Text("Link do vídeo (YouTube/URL)") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+
+                            if (secundario == null) {
+                                CardPrincipalEditor(modifier = Modifier.fillMaxWidth())
+                            } else {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    // Quadrado 1: Exercício Principal
+                                    Surface(
+                                        modifier = Modifier.width(335.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = corCardSecundarioEditor
+                                    ) {
+                                        CardPrincipalEditor(modifier = Modifier.padding(12.dp))
+                                    }
+
+                                    // Quadrado 2: Exercício Conjugado (Bi-set / Super-set)
+                                    Surface(
+                                        modifier = Modifier.width(335.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = corCardSecundarioEditor
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = if (secundario.tipo == "BISET") "2º Exercício (Bi-set)" else "2º Exercício (Super-set)",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (secundario.tipo == "BISET") Color(
+                                                    0xFF1B8A5A
+                                                ) else Color(0xFFD97706)
+                                            )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                OutlinedTextField(
+                                                    value = secundario.series,
+                                                    onValueChange = {
+                                                        val atual = secundario.copy(series = it)
+                                                        exercicios[index] = ex.copy(
+                                                            observacoes = SubstituicaoExercicio.salvarSecundario(
+                                                                ex.observacoes,
+                                                                atual
+                                                            )
+                                                        )
+                                                    },
+                                                    label = { Text("Séries", fontSize = 11.sp) },
+                                                    singleLine = true,
+                                                    modifier = Modifier.weight(0.85f)
+                                                )
+                                                OutlinedTextField(
+                                                    value = secundario.repeticoes,
+                                                    onValueChange = {
+                                                        val atual = secundario.copy(repeticoes = it)
+                                                        exercicios[index] = ex.copy(
+                                                            observacoes = SubstituicaoExercicio.salvarSecundario(
+                                                                ex.observacoes,
+                                                                atual
+                                                            )
+                                                        )
+                                                    },
+                                                    label = { Text("Reps", fontSize = 11.sp) },
+                                                    singleLine = true,
+                                                    modifier = Modifier.weight(1.1f)
+                                                )
+                                                OutlinedTextField(
+                                                    value = secundario.carga,
+                                                    onValueChange = {
+                                                        val atual = secundario.copy(carga = it)
+                                                        exercicios[index] = ex.copy(
+                                                            observacoes = SubstituicaoExercicio.salvarSecundario(
+                                                                ex.observacoes,
+                                                                atual
+                                                            )
+                                                        )
+                                                    },
+                                                    label = { Text("Carga", fontSize = 11.sp) },
+                                                    singleLine = true,
+                                                    modifier = Modifier.weight(0.95f)
+                                                )
+                                                CampoDescansoFormatado(
+                                                    valor = secundario.descanso,
+                                                    onValorChange = {
+                                                        val atual = secundario.copy(descanso = it)
+                                                        exercicios[index] = ex.copy(
+                                                            observacoes = SubstituicaoExercicio.salvarSecundario(
+                                                                ex.observacoes,
+                                                                atual
+                                                            )
+                                                        )
+                                                    },
+                                                    modifier = Modifier.weight(1.15f)
+                                                )
+                                            }
+                                            OutlinedTextField(
+                                                value = secundario.nome,
+                                                onValueChange = {
+                                                    val atual = secundario.copy(nome = it)
+                                                    exercicios[index] = ex.copy(
+                                                        observacoes = SubstituicaoExercicio.salvarSecundario(
+                                                            ex.observacoes,
+                                                            atual
+                                                        )
+                                                    )
+                                                },
+                                                label = { Text("Nome do 2º exercício") },
+                                                singleLine = true,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            OutlinedTextField(
+                                                value = secundario.observacoes,
+                                                onValueChange = {
+                                                    val atual = secundario.copy(observacoes = it)
+                                                    exercicios[index] = ex.copy(
+                                                        observacoes = SubstituicaoExercicio.salvarSecundario(
+                                                            ex.observacoes,
+                                                            atual
+                                                        )
+                                                    )
+                                                },
+                                                label = { Text("Observações / instruções") },
+                                                minLines = 2,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            OutlinedTextField(
+                                                value = secundario.videoUrl,
+                                                onValueChange = { url ->
+                                                    val atual = secundario.copy(
+                                                        videoUrl = url,
+                                                        videoTipo = if (url.isBlank()) "" else if (url.startsWith(
+                                                                "/"
+                                                            )
+                                                        ) "LOCAL" else "LINK"
+                                                    )
+                                                    exercicios[index] = ex.copy(
+                                                        observacoes = SubstituicaoExercicio.salvarSecundario(
+                                                            ex.observacoes,
+                                                            atual
+                                                        )
+                                                    )
+                                                },
+                                                label = { Text("Link do vídeo (YouTube/URL)") },
+                                                singleLine = true,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1706,11 +2166,24 @@ private fun TelaEditarFichaPrograma(
                 TextButton(
                     onClick = {
                         for (i in exercicios.indices) {
+                            val novasSeries = seriesModelo.trim().ifBlank { exercicios[i].series }
+                            val novasReps = repsModelo.trim().ifBlank { exercicios[i].repeticoes }
+                            val secAtual = SubstituicaoExercicio.obterSecundario(exercicios[i].observacoes)
+                            val obsAtualizada = if (secAtual != null) {
+                                SubstituicaoExercicio.salvarSecundario(
+                                    exercicios[i].observacoes,
+                                    secAtual.copy(series = novasSeries, repeticoes = novasReps)
+                                )
+                            } else {
+                                exercicios[i].observacoes
+                            }
                             exercicios[i] = exercicios[i].copy(
-                                series = seriesModelo.trim().ifBlank { exercicios[i].series },
-                                repeticoes = repsModelo.trim().ifBlank { exercicios[i].repeticoes }
+                                series = novasSeries,
+                                repeticoes = novasReps,
+                                observacoes = obsAtualizada
                             )
                         }
+
                         mostrarReplicador = false
                         Toast.makeText(
                             context,
@@ -1796,21 +2269,24 @@ private fun TelaEditarFichaPrograma(
         val exAlvo = exercicios[idxSub]
         DialogoSubstituirExercicio(
             nomeOriginal = exAlvo.nome,
+            modo = modoVinculoAtual,
             onDismiss = { indiceSubstituindoExercicio = -1 },
             onEscolher = { opcaoSub ->
                 exercicios[idxSub] = exAlvo.copy(
-                    observacoes = SubstituicaoExercicio.aplicar(
-                        exAlvo.observacoes,
-                        opcaoSub.nome,
-                        opcaoSub.videoUrl
+                    observacoes = SubstituicaoExercicio.aplicarVinculo(
+                        observacoes = exAlvo.observacoes,
+                        modo = modoVinculoAtual,
+                        nomeAlvo = opcaoSub.nome,
+                        videoUrl = opcaoSub.videoUrl
                     )
                 )
                 indiceSubstituindoExercicio = -1
-                Toast.makeText(
-                    context,
-                    "Opção substituta vinculada: ${opcaoSub.nome}",
-                    Toast.LENGTH_SHORT
-                ).show()
+                val msg = when (modoVinculoAtual) {
+                    ModoVinculoExercicio.SUBSTITUIR -> "Opção substituta vinculada: ${opcaoSub.nome}"
+                    ModoVinculoExercicio.BI_SET -> "Bi-set vinculado: ${opcaoSub.nome}"
+                    ModoVinculoExercicio.SUPER_SET -> "Super-set vinculado: ${opcaoSub.nome}"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             }
         )
     }

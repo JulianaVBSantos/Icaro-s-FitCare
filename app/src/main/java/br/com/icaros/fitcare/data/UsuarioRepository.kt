@@ -738,17 +738,44 @@ class UsuarioRepository(
         val alunoEntity = database.alunoDao().buscarPorIdDireto(alunoId)
         if (alunoEntity != null && !alunoEntity.firebaseId.isNullOrBlank()) {
             try {
+                val uidProf = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+                val profDoc = if (uidProf.isNotBlank()) {
+                    runCatching {
+                        FirebaseFirestore.getInstance()
+                            .collection("usuarios")
+                            .document(uidProf)
+                            .get()
+                            .await()
+                    }.getOrNull()
+                } else null
+
+                val nomeProf = profDoc?.getString("nome")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: professorAtual.nome
+                val fotoProf = profDoc?.getString("fotoPerfilBase64")
+                    ?: if (uidProf.isNotBlank()) {
+                        context.getSharedPreferences("fitcare_sessao", Context.MODE_PRIVATE)
+                            .getString("foto_prof_b64_$uidProf", null)
+                    } else null
+
                 val dadosAtualizacao = mutableMapOf<String, Any>(
                     "email" to emailNormalizado,
                     "nome" to nome.trim(),
-                    "alunoAuthUid" to uidAluno
+                    "alunoAuthUid" to uidAluno,
+                    "nomeProfessor" to nomeProf
                 )
+                if (uidProf.isNotBlank()) {
+                    dadosAtualizacao["professorUid"] = uidProf
+                }
+                if (!fotoProf.isNullOrBlank()) {
+                    dadosAtualizacao["fotoProfessorBase64"] = fotoProf
+                }
                 FirebaseFirestore.getInstance()
                     .collection("alunos")
                     .document(alunoEntity.firebaseId)
                     .set(dadosAtualizacao, SetOptions.merge())
                     .await()
-            } catch (e: Exception) {
+            } catch (_: Exception) {
             }
         }
         val usuario = UsuarioEntity(

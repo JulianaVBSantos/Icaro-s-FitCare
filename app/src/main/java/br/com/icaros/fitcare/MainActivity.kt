@@ -1,5 +1,6 @@
 package br.com.icaros.fitcare
 
+import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
@@ -2151,13 +2152,56 @@ fun TelaCadastroAluno(
                                 throw e
                             }
                             AlunoSyncWorker.agendar(context)
-                            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                            withContext(Dispatchers.IO) {
                                 try {
                                     val db = FitCareDatabase.getDatabase(context)
                                     FirestoreSyncService(
                                         db.usuarioDao(),
                                         db
                                     ).sincronizarAlunos()
+
+                                    val uidProf = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+                                    if (uidProf.isNotBlank()) {
+                                        val dbFs = FirebaseFirestore.getInstance()
+                                        val prefsLocal = context.getSharedPreferences(PREFERENCIAS_SESSAO, Context.MODE_PRIVATE)
+                                        val profDoc = runCatching {
+                                            dbFs.collection("usuarios").document(uidProf).get().await()
+                                        }.getOrNull()
+                                        val nomeProf = profDoc?.getString("nome")
+                                            ?.takeIf { it.isNotBlank() }
+                                            ?: SessaoUsuario.usuarioAtual?.nome
+                                                ?.takeIf { it.isNotBlank() }
+                                            ?: "Personal Trainer"
+                                        val fotoProf = profDoc?.getString("fotoPerfilBase64")
+                                            ?.takeIf { it.isNotBlank() }
+                                            ?: prefsLocal.getString("foto_prof_b64_$uidProf", null)
+
+                                        val dadosPersonal = hashMapOf<String, Any>(
+                                            "professorUid" to uidProf,
+                                            "nomeProfessor" to nomeProf
+                                        )
+                                        if (!fotoProf.isNullOrBlank()) {
+                                            dadosPersonal["fotoProfessorBase64"] = fotoProf
+                                        }
+
+                                        val alunoCriado = db.alunoDao().buscarPorIdDireto(alunoId)
+                                        val fbIdAluno = alunoCriado?.firebaseId.orEmpty()
+                                        if (fbIdAluno.isNotBlank()) {
+                                            dbFs.collection("alunos").document(fbIdAluno)
+                                                .set(dadosPersonal, com.google.firebase.firestore.SetOptions.merge())
+                                                .await()
+                                        } else {
+                                            val snapEmail = dbFs.collection("alunos")
+                                                .whereEqualTo("email", email.trim().lowercase())
+                                                .limit(1)
+                                                .get()
+                                                .await()
+                                            snapEmail.documents.firstOrNull()?.reference
+                                                ?.set(dadosPersonal, com.google.firebase.firestore.SetOptions.merge())
+                                                ?.await()
+                                        }
+                                    }
+
                                 } catch (_: Exception) {
                                 }
                             }
@@ -2710,8 +2754,54 @@ fun TelaDashboard(
         "treino_${tipo}_${treino.id}_${treino.dataFim}" !in idsNotificacoesLidas
     }
 
+    val eventosConclusaoTreino = remember(eventosSyncVersao, alunos) {
+        val nomes = alunos.associateBy { it.id }
+        EventoAlunoStorage(context).listarTodos()
+            .filter { ev ->
+                ev.tipo.equals("Treino", ignoreCase = true) &&
+                    ev.titulo.startsWith("Treino concluído", ignoreCase = true)
+            }
+            .sortedByDescending { it.id }
+            .take(40)
+            .map { ev ->
+                val alunoNome = nomes[ev.alunoId]?.nome ?: "Aluno"
+                Triple(ev, alunoNome, "conclusao_${ev.id}")
+            }
+    }
+    val conclusoesNaoLidas = eventosConclusaoTreino.filter { (_, _, chave) ->
+        chave !in idsNotificacoesLidas
+    }
+
     val totalNotificacoesNaoLidas =
-        notificacoesAnamneseNaoLidas.size + alertasTreinosNaoLidos.size
+        notificacoesAnamneseNaoLidas.size + alertasTreinosNaoLidos.size + conclusoesNaoLidas.size
+
+    LaunchedEffect(conclusoesNaoLidas) {
+        if (conclusoesNaoLidas.isNotEmpty()) {
+            val jaNotificadas = prefsNotificacoes
+                .getStringSet("notificacoes_push_exibidas_ids", emptySet<String>())
+                ?.toMutableSet()
+                ?: mutableSetOf<String>()
+            var houveNova = false
+            for ((ev, alunoNome, chave) in conclusoesNaoLidas) {
+                if (chave !in jaNotificadas) {
+                    val detalhe = ev.titulo.removePrefix("Treino concluído: ").ifBlank { ev.titulo }
+                    FitCareMessagingService.exibirNotificacao(
+                        context = context,
+                        titulo = "Treino concluído",
+                        mensagem = "$alunoNome finalizou: $detalhe",
+                        notificacaoId = ((ev.id % Int.MAX_VALUE).toInt())
+                    )
+                    jaNotificadas.add(chave)
+                    houveNova = true
+                }
+            }
+            if (houveNova) {
+                prefsNotificacoes.edit()
+                    .putStringSet("notificacoes_push_exibidas_ids", jaNotificadas)
+                    .apply()
+            }
+        }
+    }
 
     // Notificações na barra de status para anamneses concluídas
     LaunchedEffect(notificacoesAnamneseNaoLidas) {
@@ -2945,13 +3035,63 @@ fun TelaDashboard(
                     scope = scopeSyncProf,
                     context = context,
                     professorUid = uidProfAtual,
-                    onNovoEventoRecebido = {
-                        eventosSyncVersao++
-                    }
+                    // Só atualiza a tela. O alerta de "Treino concluído" (com o nome do aluno)
+                    // já é emitido pelo Dashboard a partir dos eventos sincronizados.
+                    onNovoEventoRecebido = { eventosSyncVersao++ }
                 )
+
                 onDispose {
                     regEventos?.remove()
                 }
+            }
+
+            // Aviso único: em alguns celulares (Xiaomi, Samsung, Huawei...) o sistema suspende o app em
+            // segundo plano e os avisos de treino concluído atrasam. Pede para liberar o consumo de bateria.
+            val prefsAvisoBateria = remember {
+                context.getSharedPreferences("fitcare_notificacoes", Context.MODE_PRIVATE)
+            }
+            var mostrarAvisoBateria by remember {
+                mutableStateOf(
+                    !prefsAvisoBateria.getBoolean("aviso_bateria_visto", false) &&
+                            !(context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager)
+                                .isIgnoringBatteryOptimizations(context.packageName)
+                )
+            }
+            if (mostrarAvisoBateria) {
+                AlertDialog(
+                    onDismissRequest = {
+                        prefsAvisoBateria.edit().putBoolean("aviso_bateria_visto", true).apply()
+                        mostrarAvisoBateria = false
+                    },
+                    title = { Text("Receber avisos sem atraso") },
+                    text = {
+                        Text(
+                            "Para ser avisado quando um aluno concluir o treino mesmo com o app fechado, " +
+                                    "libere o Ícaro's FitCare da otimização de bateria (procure o app na lista " +
+                                    "e escolha \"Não otimizar\" / \"Sem restrições\"). Em Xiaomi, Samsung e " +
+                                    "Huawei, ative também \"Início automático\" nas configurações do app."
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            prefsAvisoBateria.edit().putBoolean("aviso_bateria_visto", true).apply()
+                            mostrarAvisoBateria = false
+                            runCatching {
+                                context.startActivity(
+                                    android.content.Intent(
+                                        android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
+                                    ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }
+                        }) { Text("Abrir configurações") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = {
+                            prefsAvisoBateria.edit().putBoolean("aviso_bateria_visto", true).apply()
+                            mostrarAvisoBateria = false
+                        }) { Text("Agora não") }
+                    }
+                )
             }
 
             var fotoProfBase64 by remember(uidProfAtual) {
@@ -3378,7 +3518,7 @@ fun TelaDashboard(
                 )
             },
             text = {
-                if (notificacoesRespondidas.isEmpty() && alertasTreinos.isEmpty()) {
+                if (notificacoesRespondidas.isEmpty() && alertasTreinos.isEmpty() && eventosConclusaoTreino.isEmpty()) {
                     Text(
                         text = "Nenhuma notificação ou alerta de vencimento no momento.",
                         fontSize = 13.sp,
@@ -3393,6 +3533,37 @@ fun TelaDashboard(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
 // Alertas de treinos vencidos e a vencer (7 dias)
+                        eventosConclusaoTreino.forEach { (ev, alunoNome, chave) ->
+                            val lida = chave in idsNotificacoesLidas
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp)
+                                    .clickable { marcarNotificacaoComoLida(chave) },
+                                colors = CardDefaults.cardColors(
+                                    containerColor = if (lida) Branco else Color(0xFFE8F5E9)
+                                )
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text(
+                                        text = "Treino concluído",
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF2E7D32),
+                                        fontSize = 13.sp
+                                    )
+                                    Text(
+                                        text = "$alunoNome • ${ev.data}",
+                                        fontSize = 12.sp,
+                                        color = TextoPrincipal
+                                    )
+                                    Text(
+                                        text = ev.titulo,
+                                        fontSize = 12.sp,
+                                        color = TextoSecundario
+                                    )
+                                }
+                            }
+                        }
                         alertasTreinos.forEach { (aluno, treino, tipo) ->
                             val chave = "treino_${tipo}${treino.id}${treino.dataFim}"
                             val jaLida = chave in idsNotificacoesLidas
@@ -4742,9 +4913,11 @@ fun TelaPerfilAluno(
 
                 val treinosOrdenados = remember(treinosDoAluno) {
                     val fmt = SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR"))
-                    treinosDoAluno.sortedByDescending { t ->
-                        runCatching { fmt.parse(t.dataInicio)?.time }.getOrNull() ?: t.id
-                    }
+                    treinosDoAluno
+                        .sortedByDescending { t ->
+                            runCatching { fmt.parse(t.dataInicio)?.time }.getOrNull() ?: t.id
+                        }
+                        .distinctBy { "${it.nome.trim().lowercase()}|${it.dataInicio.trim()}" }
                 }
 
                 Cartao(
@@ -4773,6 +4946,8 @@ fun TelaPerfilAluno(
                             fontSize = 12.sp
                         )
                     } else {
+                        var treinoParaExcluirPerfil by remember { mutableStateOf<TreinoEntity?>(null) }
+
                         treinosOrdenados.forEach { treino ->
                             Card(
                                 modifier = Modifier
@@ -4786,28 +4961,72 @@ fun TelaPerfilAluno(
                                     containerColor = AzulMuitoClaro
                                 )
                             ) {
-                                Column(modifier = Modifier.padding(12.dp)) {
-                                    Text(
-                                        text = treino.nome,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = TextoPrincipal
-                                    )
-                                    Text(
-                                        text = "Início: ${treino.dataInicio}" +
-                                                if (treino.dataFim.isNotBlank()) " • Término: ${treino.dataFim}" else "",
-                                        fontSize = 11.sp,
-                                        color = TextoSecundario
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = "Toque para ver exercícios e cargas ›",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = AzulPrincipal
-                                    )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = treino.nome,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = TextoPrincipal
+                                        )
+                                        Text(
+                                            text = "Início: ${treino.dataInicio}" +
+                                                    if (treino.dataFim.isNotBlank()) " • Término: ${treino.dataFim}" else "",
+                                            fontSize = 11.sp,
+                                            color = TextoSecundario
+                                        )
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = "Toque para ver exercícios e cargas ›",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = AzulPrincipal
+                                        )
+                                    }
+                                    IconButton(onClick = { treinoParaExcluirPerfil = treino }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = "Excluir treino",
+                                            tint = Vermelho
+                                        )
+                                    }
                                 }
                             }
+                        }
+
+                        treinoParaExcluirPerfil?.let { trDel ->
+                            AlertDialog(
+                                onDismissRequest = { treinoParaExcluirPerfil = null },
+                                title = { Text("Excluir treino?") },
+                                text = { Text("Deseja excluir \"${trDel.nome}\" do histórico deste aluno?") },
+                                confirmButton = {
+                                    TextButton(onClick = {
+                                        treinoParaExcluirPerfil = null
+                                        scope.launch {
+                                            treinoRepository.excluirTreino(trDel)
+                                            withContext(Dispatchers.IO) {
+                                                runCatching {
+                                                    val db = FitCareDatabase.getDatabase(contextoEventosPerfil)
+                                                    FirestoreSyncService(db.usuarioDao(), db).excluirTreinoRemotoPorId(trDel)
+                                                }
+                                            }
+                                            Toast.makeText(contextoEventosPerfil, "Treino excluído.", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }) {
+                                        Text("Excluir", color = Vermelho, fontWeight = FontWeight.Bold)
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = { treinoParaExcluirPerfil = null }) {
+                                        Text("Cancelar")
+                                    }
+                                }
+                            )
                         }
                     }
                     Spacer(modifier = Modifier.height(6.dp))
@@ -8991,7 +9210,7 @@ fun TelaTreinos(
         )
     }
 }
-// TELA FORMULÁRIO DE TREINO (ESTILO MFIT RECOLHIDO, SUBSTITUIÇÃO POR CATEGORIA, ARRASTAR 2S COM DESTAQUE NO CARD INTEIRO)
+// TELA FORMULÁRIO DE TREINO (ESTILO MFIT RECOLHIDO, BI-SET, SUPER-SET, SUBSTITUIÇÃO E DESCANSO 00:00)
 @Composable
 fun TelaFormularioTreino(
     alunoId: Long,
@@ -9000,6 +9219,8 @@ fun TelaFormularioTreino(
     onVoltar: () -> Unit,
     onSalvo: () -> Unit
 ) {
+    var metadadosOcultosTreino by remember { mutableStateOf("") }
+    var modoVinculoAtual by remember { mutableStateOf(ModoVinculoExercicio.SUBSTITUIR) }
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     var videoPreviewFicha by remember { mutableStateOf<Triple<String, String, String>?>(null) }
     var nome by remember { mutableStateOf("") }
@@ -9224,7 +9445,8 @@ fun TelaFormularioTreino(
                 descricao = treino.descricao
                 dataInicio = treino.dataInicio
                 dataFim = treino.dataFim
-                observacoes = treino.observacoes
+                metadadosOcultosTreino = SubstituicaoExercicio.extrairMetadadosTreino(treino.observacoes)
+                observacoes = SubstituicaoExercicio.limparMetadadosTreino(treino.observacoes)
                 val exerciciosExistentes = treinoRepository
                     .listarExercicios(treinoId)
                     .first()
@@ -9233,18 +9455,13 @@ fun TelaFormularioTreino(
                 exerciciosExistentes
                     .sortedBy { it.ordem }
                     .forEachIndexed { idx, exercicio ->
-                        // No banco o descanso é gravado junto das observações ("Descanso: 01:00 • texto").
-                        // Ao reabrir a ficha, separa de volta para não duplicar na próxima gravação.
-                        val matchDescanso = Regex(
-                            "^Descanso:\\s*([^•]*?)\\s*(?:•\\s*(.*))?$",
-                            RegexOption.DOT_MATCHES_ALL
-                        ).find(exercicio.observacoes.trim())
-                        val descansoCarregado = matchDescanso?.groupValues?.getOrNull(1)?.trim().orEmpty()
-                        val obsCarregada = if (matchDescanso != null) {
-                            matchDescanso.groupValues.getOrNull(2)?.trim().orEmpty()
-                        } else {
-                            exercicio.observacoes
-                        }
+                        // Lê descanso/instruções ignorando as tags (SUB/BISET/SEC) e as devolve ao texto,
+                        // para não perder o descanso nem duplicá-lo em exercícios com vínculo.
+                        val descansoCarregado = SubstituicaoExercicio.descansoDe(exercicio.observacoes)
+                        val obsCarregada = SubstituicaoExercicio.combinar(
+                            SubstituicaoExercicio.restoSemDescanso(exercicio.observacoes),
+                            SubstituicaoExercicio.tag(exercicio.observacoes)
+                        )
                         exercicios.add(
                             ExercicioFormulario(
                                 nome = exercicio.nome,
@@ -9265,8 +9482,8 @@ fun TelaFormularioTreino(
                     exerciciosExpandidos[0] = false
                 }
                 assinaturaInicial =
-                    "${treino.nome}|${treino.descricao}|${treino.dataInicio}|${treino.dataFim}|${treino.observacoes}|" +
-                            exercicios.joinToString(";") { "${it.nome}|${it.series}|${it.repeticoes}|${it.carga}|${it.observacoes}|${it.videoTipo}|${it.videoUrl}|${it.videoNome}" }
+                    "${treino.nome}|${treino.descricao}|${treino.dataInicio}|${treino.dataFim}|$observacoes|" +
+                            exercicios.joinToString(";") { "${it.nome}|${it.series}|${it.repeticoes}|${it.carga}|${it.descanso}|${it.observacoes}|${it.videoTipo}|${it.videoUrl}|${it.videoNome}" }
             }
         } else {
             exerciciosExpandidos[0] = false
@@ -9547,49 +9764,59 @@ fun TelaFormularioTreino(
             HorizontalDivider()
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { mostrarReplicadorSeriesReps = true },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Repeat,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Replicar Séries/Reps", fontSize = 11.sp)
+                }
+                Button(
+                    onClick = { indiceExercicioCatalogo = exercicios.size - 1 },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Catálogo (Vários)", fontSize = 11.sp)
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = "Atividades (${exercicios.size})",
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
-                    color = TextoPrincipal
+                    color = TextoPrincipal,
+                    modifier = Modifier.weight(1f)
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    OutlinedButton(
-                        onClick = { mostrarReplicadorSeriesReps = true },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                        modifier = Modifier.height(32.dp)
-                    ) {
-                        Text(
-                            text = "Replicar Séries/Reps",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = AzulPrincipal
-                        )
-                    }
-                    val algumFechado = exercicios.indices.any { exerciciosExpandidos[it] != true }
-                    TextButton(
-                        onClick = {
-                            exercicios.indices.forEach { exerciciosExpandidos[it] = algumFechado }
-                        },
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
-                    ) {
-                        Text(
-                            text = if (algumFechado) "Expandir todos" else "Recolher todos",
-                            color = AzulPrincipal,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 11.sp
-                        )
-                    }
+                val algumFechado = exercicios.indices.any { exerciciosExpandidos[it] != true }
+                TextButton(
+                    onClick = {
+                        exercicios.indices.forEach { exerciciosExpandidos[it] = algumFechado }
+                    },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = if (algumFechado) "Expandir todos" else "Recolher todos",
+                        color = AzulPrincipal,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 11.sp
+                    )
                 }
             }
-            Text(
-                text = "Arraste o ícone ≡ para reordenar • ••• para substituir ou excluir • ⌄ para séries, reps, carga e descanso.",
-                fontSize = 11.sp,
-                color = TextoSecundario
-            )
             exercicios.forEachIndexed { index, exercicio ->
                 val expandido = exerciciosExpandidos[index] == true
                 val estaArrastando = reordenacao.indice == index
@@ -9627,6 +9854,8 @@ fun TelaFormularioTreino(
                         CabecalhoBlocoExercicio(
                             nome = exercicio.nome,
                             substituto = substitutoAtual,
+                            biSet = SubstituicaoExercicio.nomeBiSet(exercicio.observacoes),
+                            superSet = SubstituicaoExercicio.nomeSuperSet(exercicio.observacoes),
                             arrastando = estaArrastando,
                             expandido = expandido,
                             erroNome = exercicio.nome.isBlank() && camposObrigatoriosFaltando.isNotEmpty(),
@@ -9652,10 +9881,31 @@ fun TelaFormularioTreino(
                             onAbrirMenu = { menuOpcoesIndex = index },
                             onFecharMenu = { menuOpcoesIndex = -1 },
                             onClickNome = { indiceExercicioCatalogo = index },
-                            onSubstituir = { indiceSubstituindoExercicio = index },
+                            onSubstituir = {
+                                modoVinculoAtual = ModoVinculoExercicio.SUBSTITUIR
+                                indiceSubstituindoExercicio = index
+                            },
                             onRemoverSubstituicao = {
                                 exercicios[index] = exercicio.copy(
                                     observacoes = SubstituicaoExercicio.remover(exercicio.observacoes)
+                                )
+                            },
+                            onBiSet = {
+                                modoVinculoAtual = ModoVinculoExercicio.BI_SET
+                                indiceSubstituindoExercicio = index
+                            },
+                            onRemoverBiSet = {
+                                exercicios[index] = exercicio.copy(
+                                    observacoes = SubstituicaoExercicio.removerBiSet(exercicio.observacoes)
+                                )
+                            },
+                            onSuperSet = {
+                                modoVinculoAtual = ModoVinculoExercicio.SUPER_SET
+                                indiceSubstituindoExercicio = index
+                            },
+                            onRemoverSuperSet = {
+                                exercicios[index] = exercicio.copy(
+                                    observacoes = SubstituicaoExercicio.removerSuperSet(exercicio.observacoes)
                                 )
                             },
                             onExcluir = {
@@ -9670,125 +9920,273 @@ fun TelaFormularioTreino(
                         )
                         if (expandido) {
                             HorizontalDivider(color = AzulMuitoClaro)
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                OutlinedTextField(
-                                    value = exercicio.series,
-                                    onValueChange = { exercicios[index] = exercicio.copy(series = it) },
-                                    label = { Text("Séries *", fontSize = 10.sp) },
-                                    isError = exercicio.series.isBlank() && camposObrigatoriosFaltando.isNotEmpty(),
-                                    singleLine = true,
-                                    modifier = Modifier.weight(0.85f)
-                                )
-                                OutlinedTextField(
-                                    value = exercicio.repeticoes,
-                                    onValueChange = { exercicios[index] = exercicio.copy(repeticoes = it) },
-                                    label = { Text("Reps *", fontSize = 10.sp) },
-                                    isError = exercicio.repeticoes.isBlank() && camposObrigatoriosFaltando.isNotEmpty(),
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                OutlinedTextField(
-                                    value = exercicio.carga,
-                                    onValueChange = { exercicios[index] = exercicio.copy(carga = it) },
-                                    label = { Text("Carga", fontSize = 10.sp) },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                OutlinedTextField(
-                                    value = exercicio.descanso,
-                                    onValueChange = { exercicios[index] = exercicio.copy(descanso = it) },
-                                    label = { Text("Descanso", fontSize = 10.sp) },
-                                    placeholder = { Text("01:00", fontSize = 10.sp) },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1.15f)
-                                )
+                            val secundario = SubstituicaoExercicio.obterSecundario(exercicio.observacoes)
+                            val corCardSecundarioForm = if (temaEscuroAtivoState) {
+                                Color(0xFF1E2D3D)
+                            } else {
+                                Color(0xFFF0F6FC)
                             }
-                            OutlinedTextField(
-                                value = exercicio.nome,
-                                onValueChange = { exercicios[index] = exercicio.copy(nome = it) },
-                                label = { Text("Nome do exercício *") },
-                                isError = exercicio.nome.isBlank() && camposObrigatoriosFaltando.isNotEmpty(),
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = SubstituicaoExercicio.obsParaEdicao(exercicio.observacoes),
-                                onValueChange = { novoTexto ->
-                                    exercicios[index] = exercicio.copy(
-                                        observacoes = SubstituicaoExercicio.combinar(
-                                            novoTexto,
-                                            SubstituicaoExercicio.tag(exercicio.observacoes)
+
+                            @Composable
+                            fun CardPrincipalFormulario(modifier: Modifier = Modifier) {
+                                Column(
+                                    modifier = modifier,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (secundario != null) {
+                                        Text(
+                                            text = "1º Exercício (Principal)",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = AzulPrincipal
                                         )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        OutlinedTextField(
+                                            value = exercicio.series,
+                                            onValueChange = { exercicios[index] = exercicio.copy(series = it) },
+                                            label = { Text("Séries *", fontSize = 10.sp) },
+                                            isError = exercicio.series.isBlank() && camposObrigatoriosFaltando.isNotEmpty(),
+                                            singleLine = true,
+                                            modifier = Modifier.weight(0.85f)
+                                        )
+                                        OutlinedTextField(
+                                            value = exercicio.repeticoes,
+                                            onValueChange = { exercicios[index] = exercicio.copy(repeticoes = it) },
+                                            label = { Text("Reps *", fontSize = 10.sp) },
+                                            isError = exercicio.repeticoes.isBlank() && camposObrigatoriosFaltando.isNotEmpty(),
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedTextField(
+                                            value = exercicio.carga,
+                                            onValueChange = { exercicios[index] = exercicio.copy(carga = it) },
+                                            label = { Text("Carga", fontSize = 10.sp) },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        CampoDescansoFormatado(
+                                            valor = exercicio.descanso,
+                                            onValorChange = { exercicios[index] = exercicio.copy(descanso = it) },
+                                            modifier = Modifier.weight(1.15f)
+                                        )
+                                    }
+                                    OutlinedTextField(
+                                        value = exercicio.nome,
+                                        onValueChange = { exercicios[index] = exercicio.copy(nome = it) },
+                                        label = { Text("Nome do exercício *") },
+                                        isError = exercicio.nome.isBlank() && camposObrigatoriosFaltando.isNotEmpty(),
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
                                     )
-                                },
-                                label = { Text("Observações da atividade") },
-                                minLines = 2,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        exercicios[index] = exercicio.copy(
-                                            videoTipo = "LINK",
-                                            videoUrl = if (exercicio.videoTipo == "LINK") exercicio.videoUrl else "",
-                                            videoNome = "Link externo"
+                                    OutlinedTextField(
+                                        value = SubstituicaoExercicio.obsParaEdicao(exercicio.observacoes),
+                                        onValueChange = { novoTexto ->
+                                            exercicios[index] = exercicio.copy(
+                                                observacoes = SubstituicaoExercicio.combinar(
+                                                    novoTexto,
+                                                    SubstituicaoExercicio.tag(exercicio.observacoes)
+                                                )
+                                            )
+                                        },
+                                        label = { Text("Observações da atividade") },
+                                        minLines = 2,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                exercicios[index] = exercicio.copy(
+                                                    videoTipo = "LINK",
+                                                    videoUrl = if (exercicio.videoTipo == "LINK") exercicio.videoUrl else "",
+                                                    videoNome = "Link externo"
+                                                )
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Link (YouTube)", fontSize = 11.sp)
+                                        }
+                                        OutlinedButton(
+                                            onClick = { indiceAvisoVideoLocalForm = index },
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Importar vídeo", fontSize = 11.sp)
+                                        }
+                                    }
+                                    if (exercicio.videoTipo == "LINK") {
+                                        OutlinedTextField(
+                                            value = exercicio.videoUrl,
+                                            onValueChange = {
+                                                exercicios[index] = exercicio.copy(
+                                                    videoTipo = "LINK",
+                                                    videoUrl = it,
+                                                    videoNome = "Link externo"
+                                                )
+                                            },
+                                            label = { Text("URL do vídeo (YouTube)") },
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth()
                                         )
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Link (YouTube)", fontSize = 11.sp)
-                                }
-                                OutlinedButton(
-                                    onClick = { indiceAvisoVideoLocalForm = index },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Importar vídeo", fontSize = 11.sp)
+                                    } else if (exercicio.videoTipo == "LOCAL" && exercicio.videoUrl.isNotBlank()) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(AzulMuitoClaro, RoundedCornerShape(8.dp))
+                                                .padding(10.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "Vídeo importado: ${exercicio.videoNome.ifBlank { "Arquivo local" }}",
+                                                fontSize = 12.sp,
+                                                color = TextoPrincipal,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            TextButton(
+                                                onClick = {
+                                                    exercicios[index] = exercicio.copy(
+                                                        videoTipo = "",
+                                                        videoUrl = "",
+                                                        videoNome = ""
+                                                    )
+                                                }
+                                            ) {
+                                                Text("Remover", color = Vermelho, fontSize = 11.sp)
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                            if (exercicio.videoTipo == "LINK") {
-                                OutlinedTextField(
-                                    value = exercicio.videoUrl,
-                                    onValueChange = {
-                                        exercicios[index] = exercicio.copy(
-                                            videoTipo = "LINK",
-                                            videoUrl = it,
-                                            videoNome = "Link externo"
-                                        )
-                                    },
-                                    label = { Text("URL do vídeo (YouTube)") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            } else if (exercicio.videoTipo == "LOCAL" && exercicio.videoUrl.isNotBlank()) {
+
+                            if (secundario == null) {
+                                CardPrincipalFormulario(modifier = Modifier.fillMaxWidth())
+                            } else {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .background(AzulMuitoClaro, RoundedCornerShape(8.dp))
-                                        .padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    Text(
-                                        text = "Vídeo importado: ${exercicio.videoNome.ifBlank { "Arquivo local" }}",
-                                        fontSize = 12.sp,
-                                        color = TextoPrincipal,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    TextButton(
-                                        onClick = {
-                                            exercicios[index] = exercicio.copy(
-                                                videoTipo = "",
-                                                videoUrl = "",
-                                                videoNome = ""
+// Quadrado 1: Exercício Principal
+                                    Surface(
+                                        modifier = Modifier.width(305.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = corCardSecundarioForm
+                                    ) {
+                                        CardPrincipalFormulario(modifier = Modifier.padding(12.dp))
+                                    }
+// Quadrado 2: Exercício Conjugado (Bi-set / Super-set)
+                                    Surface(
+                                        modifier = Modifier.width(305.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = corCardSecundarioForm
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = if (secundario.tipo == "BISET") "2º Exercício (Bi-set)" else "2º Exercício (Super-set)",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (secundario.tipo == "BISET") Color(0xFF1B8A5A) else Color(0xFFD97706)
+                                            )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                OutlinedTextField(
+                                                    value = secundario.series,
+                                                    onValueChange = {
+                                                        val atual = secundario.copy(series = it)
+                                                        exercicios[index] = exercicio.copy(
+                                                            observacoes = SubstituicaoExercicio.salvarSecundario(exercicio.observacoes, atual)
+                                                        )
+                                                    },
+                                                    label = { Text("Séries", fontSize = 10.sp) },
+                                                    singleLine = true,
+                                                    modifier = Modifier.weight(0.85f)
+                                                )
+                                                OutlinedTextField(
+                                                    value = secundario.repeticoes,
+                                                    onValueChange = {
+                                                        val atual = secundario.copy(repeticoes = it)
+                                                        exercicios[index] = exercicio.copy(
+                                                            observacoes = SubstituicaoExercicio.salvarSecundario(exercicio.observacoes, atual)
+                                                        )
+                                                    },
+                                                    label = { Text("Reps", fontSize = 10.sp) },
+                                                    singleLine = true,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                OutlinedTextField(
+                                                    value = secundario.carga,
+                                                    onValueChange = {
+                                                        val atual = secundario.copy(carga = it)
+                                                        exercicios[index] = exercicio.copy(
+                                                            observacoes = SubstituicaoExercicio.salvarSecundario(exercicio.observacoes, atual)
+                                                        )
+                                                    },
+                                                    label = { Text("Carga", fontSize = 10.sp) },
+                                                    singleLine = true,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                CampoDescansoFormatado(
+                                                    valor = secundario.descanso,
+                                                    onValorChange = {
+                                                        val atual = secundario.copy(descanso = it)
+                                                        exercicios[index] = exercicio.copy(
+                                                            observacoes = SubstituicaoExercicio.salvarSecundario(exercicio.observacoes, atual)
+                                                        )
+                                                    },
+                                                    modifier = Modifier.weight(1.15f)
+                                                )
+                                            }
+                                            OutlinedTextField(
+                                                value = secundario.nome,
+                                                onValueChange = {
+                                                    val atual = secundario.copy(nome = it)
+                                                    exercicios[index] = exercicio.copy(
+                                                        observacoes = SubstituicaoExercicio.salvarSecundario(exercicio.observacoes, atual)
+                                                    )
+                                                },
+                                                label = { Text("Nome do 2º exercício") },
+                                                singleLine = true,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            OutlinedTextField(
+                                                value = secundario.observacoes,
+                                                onValueChange = {
+                                                    val atual = secundario.copy(observacoes = it)
+                                                    exercicios[index] = exercicio.copy(
+                                                        observacoes = SubstituicaoExercicio.salvarSecundario(exercicio.observacoes, atual)
+                                                    )
+                                                },
+                                                label = { Text("Observações da atividade") },
+                                                minLines = 2,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            OutlinedTextField(
+                                                value = secundario.videoUrl,
+                                                onValueChange = { url ->
+                                                    val atual = secundario.copy(
+                                                        videoUrl = url,
+                                                        videoTipo = if (url.isBlank()) "" else if (url.startsWith("/")) "LOCAL" else "LINK"
+                                                    )
+                                                    exercicios[index] = exercicio.copy(
+                                                        observacoes = SubstituicaoExercicio.salvarSecundario(exercicio.observacoes, atual)
+                                                    )
+                                                },
+                                                label = { Text("URL do vídeo (YouTube)") },
+                                                singleLine = true,
+                                                modifier = Modifier.fillMaxWidth()
                                             )
                                         }
-                                    ) {
-                                        Text("Remover", color = Vermelho, fontSize = 11.sp)
                                     }
                                 }
                             }
@@ -9805,6 +10203,14 @@ fun TelaFormularioTreino(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("+ Adicionar exercício")
+            }
+            mensagemErro?.let { erro ->
+                Text(
+                    text = erro,
+                    color = Vermelho,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
         Row(
@@ -9883,7 +10289,7 @@ fun TelaFormularioTreino(
                     }
                     val assinaturaAtual =
                         "${nome.trim()}|${descricao.trim()}|${dataInicio.trim()}|${dataFim.trim()}|${observacoes.trim()}|" +
-                                exercicios.joinToString(";") { "${it.nome.trim()}|${it.series.trim()}|${it.repeticoes.trim()}|${it.carga.trim()}|${it.observacoes.trim()}|${it.videoTipo.trim()}|${it.videoUrl.trim()}|${it.videoNome.trim()}" }
+                                exercicios.joinToString(";") { "${it.nome.trim()}|${it.series.trim()}|${it.repeticoes.trim()}|${it.carga.trim()}|${it.descanso.trim()}|${it.observacoes.trim()}|${it.videoTipo.trim()}|${it.videoUrl.trim()}|${it.videoNome.trim()}" }
                     if (treinoId != null && assinaturaAtual == assinaturaInicial) {
                         onSalvo()
                         return@Button
@@ -9892,6 +10298,9 @@ fun TelaFormularioTreino(
                     salvando = true
                     scope.launch {
                         try {
+                            val obsFinalParaSalvar = listOf(observacoes.trim(), metadadosOcultosTreino)
+                                .filter { it.isNotBlank() }
+                                .joinToString(" ")
                             val idTreinoSalvo =
                                 if (treinoId == null) {
                                     treinoRepository.inserirTreino(
@@ -9901,7 +10310,7 @@ fun TelaFormularioTreino(
                                             descricao = descricao.trim(),
                                             dataInicio = dataInicio.trim(),
                                             dataFim = dataFim.trim(),
-                                            observacoes = observacoes.trim()
+                                            observacoes = obsFinalParaSalvar
                                         )
                                     )
                                 } else {
@@ -9913,7 +10322,7 @@ fun TelaFormularioTreino(
                                             descricao = descricao.trim(),
                                             dataInicio = dataInicio.trim(),
                                             dataFim = dataFim.trim(),
-                                            observacoes = observacoes.trim()
+                                            observacoes = obsFinalParaSalvar
                                         )
                                     )
                                     treinoId
@@ -9924,13 +10333,14 @@ fun TelaFormularioTreino(
                             exercicios.forEachIndexed { index, exercicio ->
                                 val tipoVid =
                                     if (exercicio.videoUrl.isBlank()) "" else exercicio.videoTipo.trim()
-                                val obsComDescanso = buildString {
-                                    if (exercicio.descanso.isNotBlank()) append("Descanso: ${exercicio.descanso.trim()}")
-                                    if (exercicio.observacoes.isNotBlank()) {
-                                        if (isNotEmpty()) append(" • ")
-                                        append(exercicio.observacoes.trim())
-                                    }
-                                }
+                                // Mantém as tags (SUB/BISET/SEC) à frente e grava descanso/instruções separados.
+                                val obsComDescanso = SubstituicaoExercicio.combinar(
+                                    SubstituicaoExercicio.montarObs(
+                                        exercicio.descanso,
+                                        SubstituicaoExercicio.obsSemTag(exercicio.observacoes)
+                                    ),
+                                    SubstituicaoExercicio.tag(exercicio.observacoes)
+                                ).trim()
                                 treinoRepository.inserirExercicio(
                                     ExercicioEntity(
                                         treinoId = idTreinoSalvo,
@@ -9945,6 +10355,29 @@ fun TelaFormularioTreino(
                                         videoNome = exercicio.videoNome.trim()
                                     )
                                 )
+                                if (metadadosOcultosTreino.contains("[BIB:")) {
+                                    val modelosParaBib = exercicios.map { exForm ->
+                                        ExercicioFichaModel(
+                                            nome = exForm.nome.trim(),
+                                            series = exForm.series.trim(),
+                                            repeticoes = exForm.repeticoes.trim(),
+                                            carga = exForm.carga.trim(),
+                                            descanso = exForm.descanso.trim().ifBlank { "00:00" },
+                                            observacoes = exForm.observacoes.trim(),
+                                            videoTipo = if (exForm.videoUrl.isBlank()) "" else exForm.videoTipo.trim(),
+                                            videoUrl = exForm.videoUrl.trim(),
+                                            videoNome = exForm.videoNome.trim()
+                                        )
+                                    }
+                                    BibliotecaProgramasStorage.atualizarFichaBibliotecaDeTreinoDoAluno(
+                                        context = contextoEventos,
+                                        observacoesTreino = metadadosOcultosTreino,
+                                        nomeTreino = nome.trim(),
+                                        descricaoTreino = descricao.trim(),
+                                        exerciciosAtualizados = modelosParaBib
+                                    )
+                                }
+
                             }
                             if (treinoId == null) {
                                 eventoStorage.inserir(
@@ -10062,11 +10495,24 @@ fun TelaFormularioTreino(
                 TextButton(
                     onClick = {
                         for (i in exercicios.indices) {
+                            val novasSeries = seriesModelo.trim().ifBlank { exercicios[i].series }
+                            val novasReps = repsModelo.trim().ifBlank { exercicios[i].repeticoes }
+                            val secAtual = SubstituicaoExercicio.obterSecundario(exercicios[i].observacoes)
+                            val obsAtualizada = if (secAtual != null) {
+                                SubstituicaoExercicio.salvarSecundario(
+                                    exercicios[i].observacoes,
+                                    secAtual.copy(series = novasSeries, repeticoes = novasReps)
+                                )
+                            } else {
+                                exercicios[i].observacoes
+                            }
                             exercicios[i] = exercicios[i].copy(
-                                series = seriesModelo.trim().ifBlank { exercicios[i].series },
-                                repeticoes = repsModelo.trim().ifBlank { exercicios[i].repeticoes }
+                                series = novasSeries,
+                                repeticoes = novasReps,
+                                observacoes = obsAtualizada
                             )
                         }
+
                         mostrarReplicadorSeriesReps = false
                         Toast.makeText(
                             contextoEventos,
@@ -10164,19 +10610,26 @@ fun TelaFormularioTreino(
         val exAlvo = exercicios[idxSub]
         DialogoSubstituirExercicio(
             nomeOriginal = exAlvo.nome,
+            modo = modoVinculoAtual,
             onDismiss = { indiceSubstituindoExercicio = -1 },
             onEscolher = { opcaoSub ->
                 exercicios[idxSub] = exAlvo.copy(
-                    observacoes = SubstituicaoExercicio.aplicar(
-                        exAlvo.observacoes,
-                        opcaoSub.nome,
-                        opcaoSub.videoUrl
+                    observacoes = SubstituicaoExercicio.aplicarVinculo(
+                        observacoes = exAlvo.observacoes,
+                        modo = modoVinculoAtual,
+                        nomeAlvo = opcaoSub.nome,
+                        videoUrl = opcaoSub.videoUrl
                     )
                 )
                 indiceSubstituindoExercicio = -1
+                val msgToast = when (modoVinculoAtual) {
+                    ModoVinculoExercicio.SUBSTITUIR -> "Opção substituta vinculada: ${opcaoSub.nome}"
+                    ModoVinculoExercicio.BI_SET -> "Bi-set vinculado: ${opcaoSub.nome}"
+                    ModoVinculoExercicio.SUPER_SET -> "Super-set vinculado: ${opcaoSub.nome}"
+                }
                 Toast.makeText(
                     contextoEventos,
-                    "Opção substituta vinculada: ${opcaoSub.nome}",
+                    msgToast,
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -10226,7 +10679,6 @@ fun TelaFormularioTreino(
         )
     }
 }
-
 @Composable
 fun TelaDetalhesTreino(
     treinoId: Long,
@@ -10292,13 +10744,11 @@ fun TelaDetalhesTreino(
                     onVoltar = onVoltar
                 )
             }
-
             LogoFitCarePadrao(
                 modifier = Modifier.align(Alignment.Center),
                 largura = 135.dp,
                 altura = 62.dp
             )
-
             treino?.let { treinoParaEditar ->
                 IconButton(
                     onClick = { onEditar(treinoParaEditar) },
@@ -10396,12 +10846,13 @@ fun TelaDetalhesTreino(
                                 color = TextoSecundario
                             )
                         }
-                        if (treinoAtual.observacoes.isNotBlank()) {
+                        val obsTreinoLimpa = SubstituicaoExercicio.limparMetadadosTreino(treinoAtual.observacoes)
+                        if (obsTreinoLimpa.isNotBlank()) {
                             Spacer(
                                 modifier = Modifier.height(8.dp)
                             )
                             Text(
-                                text = "Observações: ${treinoAtual.observacoes}",
+                                text = "Observações: $obsTreinoLimpa",
                                 fontSize = 13.sp,
                                 color = TextoSecundario
                             )
@@ -10440,6 +10891,10 @@ fun TelaDetalhesTreino(
                         )
                     }
                     exercicios.forEachIndexed { index, exercicio ->
+                        val subDetalhe = SubstituicaoExercicio.nome(exercicio.observacoes)
+                        val biSetDetalhe = SubstituicaoExercicio.nomeBiSet(exercicio.observacoes)
+                        val superSetDetalhe = SubstituicaoExercicio.nomeSuperSet(exercicio.observacoes)
+                        val obsDetalhe = SubstituicaoExercicio.obsSemTag(exercicio.observacoes).trimEnd('•', ' ')
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -10449,105 +10904,79 @@ fun TelaDetalhesTreino(
                             ),
                             shape = RoundedCornerShape(12.dp)
                         ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                Text(
-                                    text = "${index + 1}. ${exercicio.nome}",
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = TextoPrincipal
-                                )
-                                Spacer(
-                                    modifier = Modifier.height(6.dp)
-                                )
-                                Text(
-                                    text = "${exercicio.series} séries × ${exercicio.repeticoes}",
-                                    fontSize = 13.sp,
-                                    color = TextoPrincipal
-                                )
-                                if (exercicio.carga.isNotBlank()) {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Carga: ${exercicio.carga}",
-                                        fontSize = 12.sp,
-                                        color = TextoSecundario
+                                        text = "${index + 1}. ${exercicio.nome}",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = TextoPrincipal
                                     )
-                                }
-                                val subDetalhe = SubstituicaoExercicio.nome(exercicio.observacoes)
-                                val obsDetalhe = SubstituicaoExercicio.obsSemTag(exercicio.observacoes).trimEnd('•', ' ')
-                                if (obsDetalhe.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(6.dp))
                                     Text(
-                                        text = "Observações: $obsDetalhe",
-                                        fontSize = 12.sp,
-                                        color = TextoSecundario
+                                        text = "${exercicio.series} séries × ${exercicio.repeticoes}",
+                                        fontSize = 13.sp,
+                                        color = TextoPrincipal
                                     )
-                                }
-                                if (subDetalhe.isNotBlank()) {
-                                    Text(
-                                        text = "⇄ Opção substituta para o aluno: $subDetalhe",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = AzulPrincipal
-                                    )
-                                }
-                                if (exercicio.videoUrl.isNotBlank()) {
-                                    Spacer(modifier = Modifier.height(10.dp))
-                                    Button(
-                                        onClick = {
-                                            if (exercicio.videoTipo == "LINK") {
-                                                videoEmReproducao =
-                                                    exercicio.nome to exercicio.videoUrl
-                                            } else {
-                                                try {
-                                                    val arquivo =
-                                                        java.io.File(exercicio.videoUrl)
-                                                    require(arquivo.exists()) {
-                                                        "Arquivo de vídeo não encontrado."
-                                                    }
-                                                    val uri =
-                                                        androidx.core.content.FileProvider.getUriForFile(
-                                                            context,
-                                                            "${context.packageName}.fileprovider",
-                                                            arquivo
-                                                        )
-                                                    val intent = android.content.Intent(
-                                                        android.content.Intent.ACTION_VIEW
-                                                    ).apply {
-                                                        setDataAndType(uri, "video/*")
-                                                        addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                                    }
-                                                    context.startActivity(
-                                                        android.content.Intent.createChooser(
-                                                            intent,
-                                                            "Assistir vídeo"
-                                                        )
-                                                    )
-                                                } catch (e: Exception) {
-                                                    Toast.makeText(
-                                                        context,
-                                                        e.message
-                                                            ?: "Não foi possível abrir o vídeo.",
-                                                        Toast.LENGTH_LONG
-                                                    ).show()
-                                                }
-                                            }
-                                        },
-                                        modifier = Modifier.fillMaxWidth(),
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = AzulPrincipal
-                                        )
-                                    ) {
+                                    if (exercicio.carga.isNotBlank()) {
                                         Text(
-                                            text = if (exercicio.videoTipo == "LINK") {
-                                                "▶ Assistir vídeo demonstrativo"
-                                            } else {
-                                                "▶ Assistir vídeo importado"
-                                            },
-                                            color = Color.White,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Bold
+                                            text = "Carga: ${exercicio.carga}",
+                                            fontSize = 12.sp,
+                                            color = TextoSecundario
                                         )
                                     }
+                                    if (obsDetalhe.isNotBlank()) {
+                                        Text(
+                                            text = "Observações: $obsDetalhe",
+                                            fontSize = 12.sp,
+                                            color = TextoSecundario
+                                        )
+                                    }
+                                    if (biSetDetalhe.isNotBlank()) {
+                                        Text(
+                                            text = "⊕ Bi-set: + $biSetDetalhe",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color(0xFF2E7D32)
+                                        )
+                                    }
+                                    if (superSetDetalhe.isNotBlank()) {
+                                        Text(
+                                            text = "⚡ Super-set: + $superSetDetalhe",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color(0xFFD97706)
+                                        )
+                                    }
+                                    if (subDetalhe.isNotBlank()) {
+                                        Text(
+                                            text = "⇄ Opção substituta: $subDetalhe",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = AzulPrincipal
+                                        )
+                                    }
+                                }
+                                if (exercicio.videoUrl.isNotBlank()) {
+                                    CardPreviewVideoExercicio(
+                                        tituloExercicio = exercicio.nome,
+                                        videoUrl = exercicio.videoUrl,
+                                        videoTipo = exercicio.videoTipo.ifBlank {
+                                            if (exercicio.videoUrl.startsWith("/")) "LOCAL" else "LINK"
+                                        },
+                                        modifier = Modifier
+                                            .width(86.dp)
+                                            .height(110.dp),
+                                        onAbrirPlayer = {
+                                            videoEmReproducao = exercicio.nome to exercicio.videoUrl
+                                        }
+                                    )
                                 }
                             }
                         }
