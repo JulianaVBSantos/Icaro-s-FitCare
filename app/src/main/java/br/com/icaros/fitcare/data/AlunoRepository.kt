@@ -232,6 +232,9 @@ class AlunoRepository(
             }
 
             alunoDao.excluir(alunoExistente)
+            database.usuarioDao().buscarPorAlunoId(alunoExistente.id)?.let { usrAluno ->
+                database.usuarioDao().excluirUsuarioAluno(usrAluno.id)
+            }
         }
 
         AlunoSyncWorker.agendar(context)

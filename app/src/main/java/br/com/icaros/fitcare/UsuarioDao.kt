@@ -212,4 +212,12 @@ interface UsuarioDao {
         ativo: Boolean,
         firebaseUid: String
     ): Int
+    @Query("""
+        DELETE FROM usuarios
+        WHERE id = :usuarioId
+        AND perfil = 'ALUNO'
+    """)
+    suspend fun excluirUsuarioAluno(
+        usuarioId: Long
+    ): Int
 }

@@ -233,27 +233,50 @@ class UsuarioRepository(
                 ?: email.substringBefore("@")
 
             val alunoLocalExistente = alunoDao.buscarPorFirebaseId(alunoFirebaseId)
+                ?: alunoDao.buscarPorEmail(email)
+            val alunoPorFbId = alunoDao.buscarPorFirebaseId(alunoFirebaseId)
+            val alunoPorEmail = alunoDao.buscarPorEmail(email)
 
-            val alunoLocalId = if (alunoLocalExistente != null) {
+            // Se existe registro local com o mesmo e-mail, mas de um cadastro anterior (outro firebaseId),
+            // remove o registro antigo e limpa os caches locais para iniciar um cadastro novo e limpo.
+            if (alunoPorEmail != null && alunoPorEmail.firebaseId != alunoFirebaseId) {
+                val idAntigo = alunoPorEmail.id
+                context.getSharedPreferences("fitcare_freq_aluno_$idAntigo", Context.MODE_PRIVATE)
+                    .edit().clear().apply()
+                context.getSharedPreferences("fitcare_execucao_aluno_$idAntigo", Context.MODE_PRIVATE)
+                    .edit().clear().apply()
+                context.getSharedPreferences("fitcare_treino_ativo_$idAntigo", Context.MODE_PRIVATE)
+                    .edit().clear().apply()
+                alunoDao.excluir(alunoPorEmail)
+                val prefsSessao = context.getSharedPreferences("fitcare_sessao", Context.MODE_PRIVATE)
+                prefsSessao.edit()
+                    .remove("info_prof_nome_$idAntigo")
+                    .remove("info_prof_foto_$idAntigo")
+                    .remove("aluno_id_resolvido")
+                    .apply()
+            }
+
+            val alunoLocalId = if (alunoPorFbId != null) {
                 alunoDao.atualizar(
-                    alunoLocalExistente.copy(
+                    alunoPorFbId.copy(
                         nome = nomeAluno,
                         email = email,
                         dataCadastro = documentoAluno.getString("dataCadastro")
-                            ?: alunoLocalExistente.dataCadastro,
+                            ?: alunoPorFbId.dataCadastro,
                         objetivo = documentoAluno.getString("objetivo")
-                            ?: alunoLocalExistente.objetivo,
+                            ?: alunoPorFbId.objetivo,
                         status = documentoAluno.getString("status")?.takeIf { it.isNotBlank() }
-                            ?: alunoLocalExistente.status,
+                            ?: alunoPorFbId.status,
                         observacoesProfissionais = documentoAluno.getString("observacoesProfissionais")
-                            ?: alunoLocalExistente.observacoesProfissionais,
+                            ?: alunoPorFbId.observacoesProfissionais,
                         condicoes = documentoAluno.getString("condicoes")
-                            ?: alunoLocalExistente.condicoes,
+                            ?: alunoPorFbId.condicoes,
                         restricoes = documentoAluno.getString("restricoes")
-                            ?: alunoLocalExistente.restricoes
+                            ?: alunoPorFbId.restricoes,
+                        firebaseId = alunoFirebaseId
                     )
                 )
-                alunoLocalExistente.id
+                alunoPorFbId.id
             } else {
                 alunoDao.inserir(
                     AlunoEntity(
@@ -694,10 +717,17 @@ class UsuarioRepository(
             "Você não tem permissão para criar acesso para este aluno."
         }
         val emailNormalizado = email.trim().lowercase()
-        require(
-            usuarioDao.buscarPorEmail(emailNormalizado) == null
-        ) {
-            "Este e-mail já está cadastrado."
+        val database = FitCareDatabase.getDatabase(context)
+        val usuarioExistente = usuarioDao.buscarPorEmail(emailNormalizado)
+        if (usuarioExistente != null) {
+            val alunoVinculado = usuarioExistente.alunoId?.let {
+                database.alunoDao().buscarPorIdDireto(it)
+            }
+            if (usuarioExistente.perfil == PERFIL_ALUNO && alunoVinculado == null) {
+                usuarioDao.excluirUsuarioAluno(usuarioExistente.id)
+            } else {
+                throw IllegalArgumentException("Este e-mail já está cadastrado.")
+            }
         }
         require(
             usuarioDao.buscarPorAlunoId(alunoId) == null
@@ -734,7 +764,6 @@ class UsuarioRepository(
         } finally {
             authSecundario.signOut()
         }
-        val database = FitCareDatabase.getDatabase(context)
         val alunoEntity = database.alunoDao().buscarPorIdDireto(alunoId)
         if (alunoEntity != null && !alunoEntity.firebaseId.isNullOrBlank()) {
             try {

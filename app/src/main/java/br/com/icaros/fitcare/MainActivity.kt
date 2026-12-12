@@ -905,7 +905,11 @@ fun FitCareApp(
                         TelaBibliotecaProgramasTreino(
                             repository = repository,
                             treinoRepository = treinoRepository,
-                            onVoltar = { tela = AppScreen.Treinos }
+                            onVoltar = { tela = AppScreen.Treinos },
+                            onInicio = { tela = AppScreen.Dashboard },
+                            onAlunos = { tela = AppScreen.Alunos },
+                            onTreinos = { tela = AppScreen.Treinos },
+                            onExercicios = { tela = AppScreen.GerenciarExercicios }
                         )
                     }
 
@@ -2163,18 +2167,15 @@ fun TelaCadastroAluno(
                                     val uidProf = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
                                     if (uidProf.isNotBlank()) {
                                         val dbFs = FirebaseFirestore.getInstance()
-                                        val prefsLocal = context.getSharedPreferences(PREFERENCIAS_SESSAO, Context.MODE_PRIVATE)
                                         val profDoc = runCatching {
                                             dbFs.collection("usuarios").document(uidProf).get().await()
                                         }.getOrNull()
                                         val nomeProf = profDoc?.getString("nome")
                                             ?.takeIf { it.isNotBlank() }
-                                            ?: SessaoUsuario.usuarioAtual?.nome
-                                                ?.takeIf { it.isNotBlank() }
-                                            ?: "Personal Trainer"
+                                            ?: SessaoUsuario.usuarioAtual?.nome.orEmpty()
                                         val fotoProf = profDoc?.getString("fotoPerfilBase64")
-                                            ?.takeIf { it.isNotBlank() }
-                                            ?: prefsLocal.getString("foto_prof_b64_$uidProf", null)
+                                            ?: context.getSharedPreferences(PREFERENCIAS_SESSAO, Context.MODE_PRIVATE)
+                                                .getString("foto_prof_b64_$uidProf", null)
 
                                         val dadosPersonal = hashMapOf<String, Any>(
                                             "professorUid" to uidProf,
@@ -2201,7 +2202,6 @@ fun TelaCadastroAluno(
                                                 ?.await()
                                         }
                                     }
-
                                 } catch (_: Exception) {
                                 }
                             }
@@ -3133,6 +3133,47 @@ fun TelaDashboard(
                             fotoProfBase64 = fotoRemota
                             prefsProf.edit().putString("foto_prof_b64_$uidProfAtual", fotoRemota)
                                 .apply()
+                        }
+
+                        // Garante que a foto/nome do personal estejam na nuvem e em TODOS os alunos
+                        // (inclusive recém-criados). A foto pode existir só neste aparelho.
+                        val fotoPublicar = fotoRemota?.takeIf { it.isNotBlank() }
+                            ?: prefsProf.getString("foto_prof_b64_$uidProfAtual", null)
+                                ?.takeIf { it.isNotBlank() }
+                        val nomePublicar = nomeFirestore.ifBlank { nomeRealProfessor }
+                        if (fotoRemota.isNullOrBlank() && !fotoPublicar.isNullOrBlank()) {
+                            runCatching {
+                                dbFs.collection("usuarios").document(uidProfAtual)
+                                    .set(
+                                        mapOf("fotoPerfilBase64" to fotoPublicar),
+                                        com.google.firebase.firestore.SetOptions.merge()
+                                    ).await()
+                            }
+                            if (fotoProfBase64.isNullOrBlank()) fotoProfBase64 = fotoPublicar
+                        }
+                        if (!fotoPublicar.isNullOrBlank() || nomePublicar.isNotBlank()) {
+                            val alunosDoProf = runCatching {
+                                dbFs.collection("alunos")
+                                    .whereEqualTo("professorUid", uidProfAtual)
+                                    .get().await()
+                            }.getOrNull()
+                            alunosDoProf?.documents?.forEach { docAl ->
+                                val dados = hashMapOf<String, Any>()
+                                if (!fotoPublicar.isNullOrBlank() &&
+                                    docAl.getString("fotoProfessorBase64") != fotoPublicar
+                                ) dados["fotoProfessorBase64"] = fotoPublicar
+                                if (nomePublicar.isNotBlank() &&
+                                    docAl.getString("nomeProfessor") != nomePublicar
+                                ) dados["nomeProfessor"] = nomePublicar
+                                if (dados.isNotEmpty()) {
+                                    runCatching {
+                                        docAl.reference.set(
+                                            dados,
+                                            com.google.firebase.firestore.SetOptions.merge()
+                                        ).await()
+                                    }
+                                }
+                            }
                         }
                     } catch (_: Exception) {
                     }

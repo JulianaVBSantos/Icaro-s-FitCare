@@ -29,6 +29,9 @@ import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -800,7 +803,11 @@ fun abrirCalendarioData(
 fun TelaBibliotecaProgramasTreino(
     repository: AlunoRepository,
     treinoRepository: TreinoRepository,
-    onVoltar: () -> Unit
+    onVoltar: () -> Unit,
+    onInicio: () -> Unit = {},
+    onAlunos: () -> Unit = {},
+    onTreinos: () -> Unit = {},
+    onExercicios: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1110,7 +1117,6 @@ fun TelaBibliotecaProgramasTreino(
             .fillMaxSize()
             .background(if (temaEscuroAtivoState) Color(0xFF0F1722) else Color(0xFFF5F9FC))
             .statusBarsPadding()
-            .navigationBarsPadding()
     ) {
         CabecalhoPadrao(
             titulo = "Biblioteca de Treinos",
@@ -1334,15 +1340,58 @@ fun TelaBibliotecaProgramasTreino(
                 }
             }
         }
-        // Rodapé: status da sincronização da biblioteca
-        Text(
-            text = statusSyncBib,
-            fontSize = 11.sp,
-            color = if (statusSyncBib.startsWith("Falha")) Color(0xFFD32F2F) else Color.Gray,
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(enabled = !syncBibEmAndamento) { tentativaSyncBib++ }
-                .padding(horizontal = 18.dp, vertical = 8.dp)
+        // Linha de status da nuvem (compacta) logo acima da barra de navegação
+        val falhaSyncBib = statusSyncBib.startsWith("Falha")
+        val corFundoStatus = if (temaEscuroAtivoState) Color(0xFF172331) else Color.White
+        val corTextoStatus = if (temaEscuroAtivoState) Color(0xFFA2B5C8) else Color(0xFF526579)
+        Surface(color = corFundoStatus, modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = if (falhaSyncBib) Icons.Default.CloudOff else Icons.Default.CloudDone,
+                    contentDescription = null,
+                    tint = if (falhaSyncBib) Color(0xFFD32F2F) else Color(0xFF2E9E5B),
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "${programas.size} programa(s) • ${programas.sumOf { it.fichas.size }} ficha(s) • " +
+                            statusSyncBib.removeSuffix(" Toque para tentar novamente."),
+                    fontSize = 10.sp,
+                    color = if (falhaSyncBib) Color(0xFFD32F2F) else corTextoStatus,
+                    maxLines = 2,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = { tentativaSyncBib++ },
+                    enabled = !syncBibEmAndamento,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Sync,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = if (syncBibEmAndamento) "Sincronizando..." else "Sincronizar",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+        // Mesma barra de navegação do Dashboard (Início, Alunos, Treinos, Exercícios)
+        DashboardBottomBar(
+            telaAtual = AppScreen.Treinos,
+            onInicio = onInicio,
+            onAlunos = onAlunos,
+            onTreinos = onTreinos,
+            onExercicios = onExercicios
         )
     }
 // Diálogo Clonar para Outra Pasta da Biblioteca
