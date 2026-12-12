@@ -6,6 +6,7 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import br.com.icaros.fitcare.BuildConfig
 
 @Database(
     entities = [
@@ -365,6 +366,10 @@ abstract class FitCareDatabase : RoomDatabase() {
 
         val MIGRATION_6_7 = object : Migration(6, 7) {
             override fun migrate(db: SupportSQLiteDatabase) {
+                val emailProfInicial = BuildConfig.PROFESSOR_EMAIL
+                    .trim()
+                    .lowercase()
+                    .replace("'", "''")
 
                 db.execSQL(
                     "ALTER TABLE alunos ADD COLUMN professorId INTEGER"
@@ -375,7 +380,7 @@ abstract class FitCareDatabase : RoomDatabase() {
                     UPDATE alunos SET professorId = (
                         SELECT id
                         FROM usuarios
-                        WHERE LOWER(email) = 'REMOVED_EMAIL'
+                        WHERE LOWER(email) = '$emailProfInicial'
                           AND perfil = 'PROFESSOR'
                         LIMIT 1
                     )
@@ -399,7 +404,7 @@ abstract class FitCareDatabase : RoomDatabase() {
                     SET professorId = (
                         SELECT id
                         FROM usuarios
-                        WHERE LOWER(email) = 'REMOVED_EMAIL'
+                        WHERE LOWER(email) = '$emailProfInicial'
                           AND perfil = 'PROFESSOR'
                         LIMIT 1
                     )
