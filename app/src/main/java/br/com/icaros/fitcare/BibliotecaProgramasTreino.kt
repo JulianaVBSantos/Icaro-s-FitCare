@@ -1662,6 +1662,7 @@ private fun TelaEditarFichaPrograma(
     var menuOpcoesIndex by remember { mutableIntStateOf(-1) }
     var indiceSubstituindoExercicio by remember { mutableIntStateOf(-1) }
     var modoVinculoAtual by remember { mutableStateOf(ModoVinculoExercicio.SUBSTITUIR) }
+    var etapaTriSet by remember { mutableIntStateOf(2) }
 
     var indiceSelecionandoUnico by remember { mutableIntStateOf(-1) }
 
@@ -1671,6 +1672,7 @@ private fun TelaEditarFichaPrograma(
     var abrirCatalogoMulti by remember { mutableStateOf(false) }
     var camposFaltando by remember { mutableStateOf<List<String>>(emptyList()) }
     var mostrarPopupObrigatorios by remember { mutableStateOf(false) }
+    var videoPreviewFicha by remember { mutableStateOf<Triple<String, String, String>?>(null) }
 
     val reordenacao = remember { ReordenacaoState() }
     EfeitoAutoScrollReordenacao(reordenacao, scrollState)
@@ -1802,6 +1804,7 @@ private fun TelaEditarFichaPrograma(
                             substituto = substitutoAtual,
                             biSet = SubstituicaoExercicio.nomeBiSet(ex.observacoes),
                             superSet = SubstituicaoExercicio.nomeSuperSet(ex.observacoes),
+                            triSet = SubstituicaoExercicio.nomeTriSet(ex.observacoes),
                             arrastando = estaArrastando,
                             expandido = expandido,
                             erroNome = ex.nome.isBlank() && camposFaltando.isNotEmpty(),
@@ -1852,6 +1855,16 @@ private fun TelaEditarFichaPrograma(
                             onRemoverSuperSet = {
                                 exercicios[index] = ex.copy(
                                     observacoes = SubstituicaoExercicio.removerSuperSet(ex.observacoes)
+                                )
+                            },
+                            onTriSet = {
+                                modoVinculoAtual = ModoVinculoExercicio.TRI_SET
+                                etapaTriSet = 2
+                                indiceSubstituindoExercicio = index
+                            },
+                            onRemoverTriSet = {
+                                exercicios[index] = ex.copy(
+                                    observacoes = SubstituicaoExercicio.removerTriSet(ex.observacoes)
                                 )
                             },
                             onExcluir = {
@@ -1963,6 +1976,43 @@ private fun TelaEditarFichaPrograma(
                                         singleLine = true,
                                         modifier = Modifier.fillMaxWidth()
                                     )
+                                    val urlPreviewBib = ex.videoUrl.ifBlank {
+                                        CatalogoExerciciosStorage.videoDoCatalogo(context, ex.nome)
+                                    }
+                                    if (urlPreviewBib.isNotBlank()) {
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            CardPreviewVideoExercicio(
+                                                tituloExercicio = ex.nome.ifBlank { "Exercício" },
+                                                videoUrl = urlPreviewBib,
+                                                videoTipo = ex.videoTipo.ifBlank {
+                                                    if (urlPreviewBib.startsWith("/")) "LOCAL" else "LINK"
+                                                },
+                                                modifier = Modifier
+                                                    .width(96.dp)
+                                                    .height(72.dp),
+                                                onAbrirPlayer = {
+                                                    videoPreviewFicha = Triple(
+                                                        ex.nome.ifBlank { "Exercício" },
+                                                        urlPreviewBib,
+                                                        ex.videoTipo.ifBlank {
+                                                            if (urlPreviewBib.startsWith("/")) "LOCAL" else "LINK"
+                                                        }
+                                                    )
+                                                }
+                                            )
+                                            Text(
+                                                text = "Toque para pré-visualizar o vídeo",
+                                                fontSize = 12.sp,
+                                                color = Color.Gray,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                    }
                                 }
                             }
 
@@ -1995,12 +2045,18 @@ private fun TelaEditarFichaPrograma(
                                             verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
                                             Text(
-                                                text = if (secundario.tipo == "BISET") "2º Exercício (Bi-set)" else "2º Exercício (Super-set)",
+                                                text = when (secundario.tipo) {
+                                                    "BISET" -> "2º Exercício (Bi-set)"
+                                                    "TRISET" -> "2º Exercício (Tri-set)"
+                                                    else -> "2º Exercício (Super-set)"
+                                                },
                                                 fontSize = 12.sp,
                                                 fontWeight = FontWeight.Bold,
-                                                color = if (secundario.tipo == "BISET") Color(
-                                                    0xFF1B8A5A
-                                                ) else Color(0xFFD97706)
+                                                color = when (secundario.tipo) {
+                                                    "BISET" -> Color(0xFF1B8A5A)
+                                                    "TRISET" -> Color(0xFF7C3AED)
+                                                    else -> Color(0xFFD97706)
+                                                }
                                             )
                                             Row(
                                                 modifier = Modifier.fillMaxWidth(),
@@ -2116,6 +2172,81 @@ private fun TelaEditarFichaPrograma(
                                                 singleLine = true,
                                                 modifier = Modifier.fillMaxWidth()
                                             )
+                                            val urlPreviewSecBib = secundario.videoUrl.ifBlank {
+                                                CatalogoExerciciosStorage.videoDoCatalogo(context, secundario.nome)
+                                            }
+                                            if (urlPreviewSecBib.isNotBlank()) {
+                                                Spacer(modifier = Modifier.height(8.dp))
+                                                CardPreviewVideoExercicio(
+                                                    tituloExercicio = secundario.nome.ifBlank { "2º exercício" },
+                                                    videoUrl = urlPreviewSecBib,
+                                                    videoTipo = secundario.videoTipo.ifBlank {
+                                                        if (urlPreviewSecBib.startsWith("/")) "LOCAL" else "LINK"
+                                                    },
+                                                    modifier = Modifier
+                                                        .width(96.dp)
+                                                        .height(72.dp),
+                                                    onAbrirPlayer = {
+                                                        videoPreviewFicha = Triple(
+                                                            secundario.nome.ifBlank { "2º exercício" },
+                                                            urlPreviewSecBib,
+                                                            secundario.videoTipo.ifBlank {
+                                                                if (urlPreviewSecBib.startsWith("/")) "LOCAL" else "LINK"
+                                                            }
+                                                        )
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // Quadrado 3: 3º exercício do Tri-set
+                                    if (secundario.tipo == "TRISET") {
+                                        val terciario = SubstituicaoExercicio.obterTerciario(ex.observacoes)
+                                        Surface(
+                                            modifier = Modifier.width(335.dp),
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = corCardSecundarioEditor
+                                        ) {
+                                            if (terciario != null) {
+                                                CardExercicioConjugadoEditor(
+                                                    titulo = "3º Exercício (Tri-set)",
+                                                    corTitulo = Color(0xFF7C3AED),
+                                                    dados = terciario,
+                                                    rotuloNome = "Nome do 3º exercício",
+                                                    onAlterar = { novoTer ->
+                                                        exercicios[index] = ex.copy(
+                                                            observacoes = SubstituicaoExercicio.salvarSecundario(
+                                                                ex.observacoes,
+                                                                secundario,
+                                                                novoTer
+                                                            )
+                                                        )
+                                                    }
+                                                )
+                                            } else {
+                                                Column(
+                                                    modifier = Modifier.padding(12.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "3º Exercício (Tri-set)",
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = Color(0xFF7C3AED)
+                                                    )
+                                                    OutlinedButton(
+                                                        onClick = {
+                                                            modoVinculoAtual = ModoVinculoExercicio.TRI_SET
+                                                            etapaTriSet = 3
+                                                            indiceSubstituindoExercicio = index
+                                                        },
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    ) {
+                                                        Text("Escolher 3º exercício")
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -2218,10 +2349,12 @@ private fun TelaEditarFichaPrograma(
                             val novasSeries = seriesModelo.trim().ifBlank { exercicios[i].series }
                             val novasReps = repsModelo.trim().ifBlank { exercicios[i].repeticoes }
                             val secAtual = SubstituicaoExercicio.obterSecundario(exercicios[i].observacoes)
+                            val terAtual = SubstituicaoExercicio.obterTerciario(exercicios[i].observacoes)
                             val obsAtualizada = if (secAtual != null) {
                                 SubstituicaoExercicio.salvarSecundario(
                                     exercicios[i].observacoes,
-                                    secAtual.copy(series = novasSeries, repeticoes = novasReps)
+                                    secAtual.copy(series = novasSeries, repeticoes = novasReps),
+                                    terAtual?.copy(series = novasSeries, repeticoes = novasReps)
                                 )
                             } else {
                                 exercicios[i].observacoes
@@ -2316,28 +2449,50 @@ private fun TelaEditarFichaPrograma(
     if (indiceSubstituindoExercicio in exercicios.indices) {
         val idxSub = indiceSubstituindoExercicio
         val exAlvo = exercicios[idxSub]
-        DialogoSubstituirExercicio(
-            nomeOriginal = exAlvo.nome,
-            modo = modoVinculoAtual,
-            onDismiss = { indiceSubstituindoExercicio = -1 },
-            onEscolher = { opcaoSub ->
-                exercicios[idxSub] = exAlvo.copy(
-                    observacoes = SubstituicaoExercicio.aplicarVinculo(
-                        observacoes = exAlvo.observacoes,
-                        modo = modoVinculoAtual,
-                        nomeAlvo = opcaoSub.nome,
-                        videoUrl = opcaoSub.videoUrl
+        key(etapaTriSet, modoVinculoAtual) {
+            DialogoSubstituirExercicio(
+                nomeOriginal = exAlvo.nome,
+                modo = modoVinculoAtual,
+                etapaTriSet = etapaTriSet,
+                onDismiss = { indiceSubstituindoExercicio = -1 },
+                onEscolher = { opcaoSub ->
+                    val escolhendoTerceiro =
+                        modoVinculoAtual == ModoVinculoExercicio.TRI_SET && etapaTriSet == 3
+                    exercicios[idxSub] = exAlvo.copy(
+                        observacoes = if (escolhendoTerceiro) {
+                            SubstituicaoExercicio.aplicarTerceiro(
+                                observacoes = exAlvo.observacoes,
+                                nomeAlvo = opcaoSub.nome,
+                                videoUrl = opcaoSub.videoUrl
+                            )
+                        } else {
+                            SubstituicaoExercicio.aplicarVinculo(
+                                observacoes = exAlvo.observacoes,
+                                modo = modoVinculoAtual,
+                                nomeAlvo = opcaoSub.nome,
+                                videoUrl = opcaoSub.videoUrl
+                            )
+                        }
                     )
-                )
-                indiceSubstituindoExercicio = -1
-                val msg = when (modoVinculoAtual) {
-                    ModoVinculoExercicio.SUBSTITUIR -> "Opção substituta vinculada: ${opcaoSub.nome}"
-                    ModoVinculoExercicio.BI_SET -> "Bi-set vinculado: ${opcaoSub.nome}"
-                    ModoVinculoExercicio.SUPER_SET -> "Super-set vinculado: ${opcaoSub.nome}"
+                    val msg = when (modoVinculoAtual) {
+                        ModoVinculoExercicio.SUBSTITUIR -> "Opção substituta vinculada: ${opcaoSub.nome}"
+                        ModoVinculoExercicio.BI_SET -> "Bi-set vinculado: ${opcaoSub.nome}"
+                        ModoVinculoExercicio.SUPER_SET -> "Super-set vinculado: ${opcaoSub.nome}"
+                        ModoVinculoExercicio.TRI_SET ->
+                            if (escolhendoTerceiro) "Tri-set completo: 3º exercício ${opcaoSub.nome}"
+                            else "Tri-set: 2º exercício ${opcaoSub.nome}. Agora escolha o 3º."
+                    }
+                    if (modoVinculoAtual == ModoVinculoExercicio.TRI_SET && !escolhendoTerceiro) {
+                        // Continua para a escolha do 3º exercício do tri-set
+                        etapaTriSet = 3
+                    } else {
+                        indiceSubstituindoExercicio = -1
+                        etapaTriSet = 2
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 }
-                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-            }
-        )
+            )
+        }
     }
     if (mostrarPopupObrigatorios) {
         AlertDialog(
@@ -2355,6 +2510,14 @@ private fun TelaEditarFichaPrograma(
             confirmButton = {
                 TextButton(onClick = { mostrarPopupObrigatorios = false }) { Text("ENTENDI") }
             }
+        )
+    }
+    videoPreviewFicha?.let { (titulo, url, tipo) ->
+        DialogoPlayerVideoExercicio(
+            tituloExercicio = titulo,
+            videoUrl = url,
+            videoTipo = tipo,
+            onFechar = { videoPreviewFicha = null }
         )
     }
 }

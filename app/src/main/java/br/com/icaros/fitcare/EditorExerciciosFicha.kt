@@ -9,10 +9,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -72,11 +75,12 @@ import org.json.JSONObject
 enum class ModoVinculoExercicio {
     SUBSTITUIR,
     BI_SET,
-    SUPER_SET
+    SUPER_SET,
+    TRI_SET
 }
 
 data class DadosExercicioSecundario(
-    val tipo: String = "BISET", // "BISET" ou "SUPERSET"
+    val tipo: String = "BISET", // "BISET", "SUPERSET" ou "TRISET" (no tri-set o 2º e o 3º exercício usam "TRISET")
     val nome: String = "",
     val series: String = "3",
     val repeticoes: String = "12",
@@ -142,15 +146,17 @@ fun CampoDescansoFormatado(
 
 /**
  * Utilitários para metadados internos do treino (tags de biblioteca) e vínculos de exercício:
- * [SUB:Nome|url], [BISET:Nome|url], [SUPERSET:Nome|url], [SEC:{json}]
+ * [SUB:Nome|url], [BISET:Nome|url], [SUPERSET:Nome|url], [TRISET:Nome|url], [SEC:{json}], [TER:{json}]
+ * (TER = 3º exercício do tri-set; tudo continua dentro de `observacoes`, sem mudar o banco)
  * Compatível 100% com o banco Room v17 sem migração destrutiva.
  */
 object SubstituicaoExercicio {
-    private val REGEX_TAGS_EXERCICIO = Regex("""\[(SUB|BISET|SUPERSET|SEC):[^\]]*\]\s*""")
+    private val REGEX_TAGS_EXERCICIO = Regex("""\[(SUB|BISET|SUPERSET|TRISET|SEC|TER):[^\]]*\]\s*""")
     private val REGEX_SUB = Regex("""\[SUB:([^|\]]*)""")
     private val REGEX_BISET = Regex("""\[BISET:([^|\]]*)""")
     private val REGEX_SUPERSET = Regex("""\[SUPERSET:([^|\]]*)""")
     private val REGEX_SEC = Regex("""\[SEC:([^\]]*)\]""")
+    private val REGEX_TER = Regex("""\[TER:([^\]]*)\]""")
     private val REGEX_META_TREINO = Regex("""\s*\[(BIB|HASH):[^\]]*\]""")
 
     fun nome(observacoes: String): String =
@@ -162,26 +168,65 @@ object SubstituicaoExercicio {
     fun nomeSuperSet(observacoes: String): String =
         REGEX_SUPERSET.find(observacoes)?.groupValues?.getOrNull(1)?.trim().orEmpty()
 
+    private fun lerJsonExercicio(raw: String, tipoPadrao: String): DadosExercicioSecundario? {
+        if (raw.isBlank()) return null
+        val parsed = runCatching {
+            val obj = JSONObject(raw)
+            DadosExercicioSecundario(
+                tipo = obj.optString("tipo", tipoPadrao),
+                nome = obj.optString("nome"),
+                series = obj.optString("series", "3"),
+                repeticoes = obj.optString("repeticoes", "12"),
+                carga = obj.optString("carga"),
+                descanso = obj.optString("descanso", "00:00"),
+                observacoes = obj.optString("observacoes"),
+                videoTipo = obj.optString("videoTipo"),
+                videoUrl = obj.optString("videoUrl"),
+                videoNome = obj.optString("videoNome")
+            )
+        }.getOrNull()
+        return parsed?.takeIf { it.nome.isNotBlank() }
+    }
+
+    private fun jsonExercicio(d: DadosExercicioSecundario): String = JSONObject().apply {
+        put("tipo", d.tipo)
+        put("nome", d.nome.trim())
+        put("series", d.series.trim())
+        put("repeticoes", d.repeticoes.trim())
+        put("carga", d.carga.trim())
+        put("descanso", d.descanso.trim())
+        put("observacoes", d.observacoes.trim())
+        put("videoTipo", d.videoTipo.trim())
+        put("videoUrl", d.videoUrl.trim())
+        put("videoNome", d.videoNome.trim())
+    }.toString()
+
+    /** 3º exercício do tri-set (tag [TER:{json}]). Só existe junto com um 2º exercício do tipo TRISET. */
+    fun obterTerciario(observacoes: String): DadosExercicioSecundario? {
+        val sec = obterSecundario(observacoes)
+        if (sec == null || sec.tipo != "TRISET") return null
+        return lerJsonExercicio(
+            REGEX_TER.find(observacoes)?.groupValues?.getOrNull(1)?.trim().orEmpty(),
+            "TRISET"
+        )?.copy(tipo = "TRISET")
+    }
+
+    /** True quando o exercício é um tri-set (2º exercício marcado como TRISET). */
+    fun ehTriSet(observacoes: String): Boolean = obterSecundario(observacoes)?.tipo == "TRISET"
+
+    /** "Nome2 + Nome3" do tri-set (só o que já foi escolhido). Vazio se não for tri-set. */
+    fun nomeTriSet(observacoes: String): String {
+        val sec = obterSecundario(observacoes) ?: return ""
+        if (sec.tipo != "TRISET") return ""
+        val ter = obterTerciario(observacoes)
+        return listOfNotNull(sec.nome.takeIf { it.isNotBlank() }, ter?.nome?.takeIf { it.isNotBlank() })
+            .joinToString(" + ")
+    }
+
     fun obterSecundario(observacoes: String): DadosExercicioSecundario? {
         val raw = REGEX_SEC.find(observacoes)?.groupValues?.getOrNull(1)?.trim().orEmpty()
-        if (raw.isNotBlank()) {
-            val parsed = runCatching {
-                val obj = JSONObject(raw)
-                DadosExercicioSecundario(
-                    tipo = obj.optString("tipo", "BISET"),
-                    nome = obj.optString("nome"),
-                    series = obj.optString("series", "3"),
-                    repeticoes = obj.optString("repeticoes", "12"),
-                    carga = obj.optString("carga"),
-                    descanso = obj.optString("descanso", "00:00"),
-                    observacoes = obj.optString("observacoes"),
-                    videoTipo = obj.optString("videoTipo"),
-                    videoUrl = obj.optString("videoUrl"),
-                    videoNome = obj.optString("videoNome")
-                )
-            }.getOrNull()
-            if (parsed != null && parsed.nome.isNotBlank()) return parsed
-        }
+        val parsed = lerJsonExercicio(raw, "BISET")
+        if (parsed != null) return parsed
         // Fallback legado para tags simples [BISET:nome|url] ou [SUPERSET:nome|url]
         val mBi = Regex("""\[BISET:([^|\]]+)\|?([^\]]*)\]""").find(observacoes)
         if (mBi != null) {
@@ -206,32 +251,61 @@ object SubstituicaoExercicio {
         return null
     }
 
-    fun salvarSecundario(observacoes: String, sec: DadosExercicioSecundario?): String {
+    /**
+     * Grava o 2º exercício (bi-set / super-set / tri-set) e, no tri-set, o 3º.
+     * Sem o parâmetro [ter] o 3º exercício já gravado é preservado; ele só é mantido se o 2º for do tipo TRISET.
+     * Passar [sec] nulo remove todo o vínculo (inclusive o 3º exercício).
+     */
+    fun salvarSecundario(
+        observacoes: String,
+        sec: DadosExercicioSecundario?,
+        ter: DadosExercicioSecundario? = obterTerciario(observacoes)
+    ): String {
         val limpa = observacoes
-            .replace(Regex("""\[(BISET|SUPERSET|SEC):[^\]]*\]\s*"""), "")
+            .replace(Regex("""\[(BISET|SUPERSET|TRISET|SEC|TER):[^\]]*\]\s*"""), "")
         val tagsRestantes = extrairTagsPreservadas(limpa)
         val textoLimpo = obsParaEdicao(limpa)
         if (sec == null || sec.nome.isBlank()) {
             return combinar(textoLimpo, tagsRestantes).trim()
         }
-        val json = JSONObject().apply {
-            put("tipo", sec.tipo)
-            put("nome", sec.nome.trim())
-            put("series", sec.series.trim())
-            put("repeticoes", sec.repeticoes.trim())
-            put("carga", sec.carga.trim())
-            put("descanso", sec.descanso.trim())
-            put("observacoes", sec.observacoes.trim())
-            put("videoTipo", sec.videoTipo.trim())
-            put("videoUrl", sec.videoUrl.trim())
-            put("videoNome", sec.videoNome.trim())
-        }.toString()
         val tagPrincipal = "[${sec.tipo}:${sec.nome.trim()}|${sec.videoUrl.trim()}]"
-        val tagSec = "[SEC:$json]"
-        val todasTags = listOf(tagsRestantes, tagPrincipal, tagSec)
+        val tagSec = "[SEC:${jsonExercicio(sec)}]"
+        val terValido = ter?.takeIf { sec.tipo == "TRISET" && it.nome.isNotBlank() }
+        val tagTer = terValido?.let { "[TER:${jsonExercicio(it.copy(tipo = "TRISET"))}]" }.orEmpty()
+        val todasTags = listOf(tagsRestantes, tagPrincipal, tagSec, tagTer)
             .filter { it.isNotBlank() }
             .joinToString(" ")
         return combinar(textoLimpo, todasTags).trim()
+    }
+
+    /** Define o 3º exercício do tri-set (o 2º exercício precisa existir e ser do tipo TRISET). */
+    fun aplicarTerceiro(
+        observacoes: String,
+        nomeAlvo: String,
+        videoUrl: String,
+        seriesPadrao: String = "3",
+        repsPadrao: String = "12"
+    ): String {
+        val sec = obterSecundario(observacoes) ?: return observacoes
+        if (sec.tipo != "TRISET") return observacoes
+        val tipoVid = when {
+            videoUrl.startsWith("/") -> "LOCAL"
+            videoUrl.isNotBlank() -> "LINK"
+            else -> ""
+        }
+        return salvarSecundario(
+            observacoes,
+            sec,
+            DadosExercicioSecundario(
+                tipo = "TRISET",
+                nome = nomeAlvo.trim(),
+                series = seriesPadrao,
+                repeticoes = repsPadrao,
+                videoTipo = tipoVid,
+                videoUrl = videoUrl.trim(),
+                videoNome = if (videoUrl.isNotBlank()) "Vídeo demonstrativo" else ""
+            )
+        )
     }
     fun aplicarVinculo(
         observacoes: String,
@@ -249,7 +323,11 @@ object SubstituicaoExercicio {
             val todasTags = listOf(tagsRestantes, novaTag).filter { it.isNotBlank() }.joinToString(" ")
             return combinar(textoLimpo, todasTags).trim()
         }
-        val tipoSec = if (modo == ModoVinculoExercicio.BI_SET) "BISET" else "SUPERSET"
+        val tipoSec = when (modo) {
+            ModoVinculoExercicio.BI_SET -> "BISET"
+            ModoVinculoExercicio.TRI_SET -> "TRISET"
+            else -> "SUPERSET"
+        }
         val tipoVid = when {
             videoUrl.startsWith("/") -> "LOCAL"
             videoUrl.isNotBlank() -> "LINK"
@@ -265,7 +343,8 @@ object SubstituicaoExercicio {
                 videoTipo = tipoVid,
                 videoUrl = videoUrl.trim(),
                 videoNome = if (videoUrl.isNotBlank()) "Vídeo demonstrativo" else ""
-            )
+            ),
+            ter = null
         )
     }
 
@@ -279,6 +358,9 @@ object SubstituicaoExercicio {
         salvarSecundario(observacoes, null)
 
     fun removerSuperSet(observacoes: String): String =
+        salvarSecundario(observacoes, null)
+
+    fun removerTriSet(observacoes: String): String =
         salvarSecundario(observacoes, null)
 
     fun limparMetadadosTreino(observacoesTreino: String): String =
@@ -472,6 +554,7 @@ fun CabecalhoBlocoExercicio(
     substituto: String,
     biSet: String = "",
     superSet: String = "",
+    triSet: String = "",
     arrastando: Boolean,
     expandido: Boolean,
     erroNome: Boolean,
@@ -490,6 +573,8 @@ fun CabecalhoBlocoExercicio(
     onRemoverBiSet: () -> Unit = {},
     onSuperSet: () -> Unit = {},
     onRemoverSuperSet: () -> Unit = {},
+    onTriSet: () -> Unit = {},
+    onRemoverTriSet: () -> Unit = {},
     onExcluir: () -> Unit,
     onAlternarExpandir: () -> Unit
 ) {
@@ -549,6 +634,16 @@ fun CabecalhoBlocoExercicio(
                     overflow = TextOverflow.Ellipsis
                 )
             }
+            if (triSet.isNotBlank()) {
+                Text(
+                    text = "▤ Tri-set: + $triSet",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFF7C3AED),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             if (substituto.isNotBlank()) {
                 Text(
                     text = "⇄ Opção substituta: $substituto",
@@ -604,6 +699,23 @@ fun CabecalhoBlocoExercicio(
                     )
                 }
                 DropdownMenuItem(
+                    text = { Text("Tri-set (3 exercícios variados)") },
+                    leadingIcon = { Icon(Icons.Default.Link, contentDescription = null, tint = Color(0xFF7C3AED)) },
+                    onClick = {
+                        onFecharMenu()
+                        onTriSet()
+                    }
+                )
+                if (triSet.isNotBlank()) {
+                    DropdownMenuItem(
+                        text = { Text("Remover Tri-set") },
+                        onClick = {
+                            onFecharMenu()
+                            onRemoverTriSet()
+                        }
+                    )
+                }
+                DropdownMenuItem(
                     text = { Text("Substituir exercício") },
                     leadingIcon = { Icon(Icons.Default.SwapHoriz, contentDescription = null, tint = corDestaque) },
                     onClick = {
@@ -643,6 +755,7 @@ fun CabecalhoBlocoExercicio(
 fun DialogoSubstituirExercicio(
     nomeOriginal: String,
     modo: ModoVinculoExercicio = ModoVinculoExercicio.SUBSTITUIR,
+    etapaTriSet: Int = 2,
     onEscolher: (ItemCatalogoExercicio) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -665,8 +778,11 @@ fun DialogoSubstituirExercicio(
         ModoVinculoExercicio.SUBSTITUIR -> "Substituir: ${nomeOriginal.ifBlank { "exercício" }}"
         ModoVinculoExercicio.BI_SET -> "Bi-set com: ${nomeOriginal.ifBlank { "exercício" }}"
         ModoVinculoExercicio.SUPER_SET -> "Super-set com: ${nomeOriginal.ifBlank { "exercício" }}"
+        ModoVinculoExercicio.TRI_SET -> "Tri-set com: ${nomeOriginal.ifBlank { "exercício" }} (${etapaTriSet}º exercício)"
     }
     val subtituloDialogo = when {
+        modo == ModoVinculoExercicio.TRI_SET ->
+            "Tri-set: escolha o ${etapaTriSet}º exercício (de 3). Pode ser de qualquer grupo muscular; os três são feitos em sequência."
         modo == ModoVinculoExercicio.SUPER_SET ->
             "Selecione qualquer exercício do catálogo para combinar em Super-set sem intervalo."
         categoria != null && modo == ModoVinculoExercicio.BI_SET ->
@@ -746,4 +862,123 @@ fun DialogoSubstituirExercicio(
             TextButton(onClick = onDismiss) { Text("Fechar") }
         }
     )
+}
+
+/**
+ * Quadrado de edição de um exercício conjugado (usado para o 3º exercício do tri-set),
+ * com os mesmos campos do 2º exercício do bi-set / super-set.
+ */
+@Composable
+fun CardExercicioConjugadoEditor(
+    titulo: String,
+    corTitulo: Color,
+    dados: DadosExercicioSecundario,
+    rotuloNome: String,
+    onAlterar: (DadosExercicioSecundario) -> Unit
+) {
+    val context = LocalContext.current
+    var videoPreview by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+    Column(
+        modifier = Modifier.padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = titulo,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            color = corTitulo
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            OutlinedTextField(
+                value = dados.series,
+                onValueChange = { onAlterar(dados.copy(series = it)) },
+                label = { Text("Séries", fontSize = 10.sp) },
+                singleLine = true,
+                modifier = Modifier.weight(0.85f)
+            )
+            OutlinedTextField(
+                value = dados.repeticoes,
+                onValueChange = { onAlterar(dados.copy(repeticoes = it)) },
+                label = { Text("Reps", fontSize = 10.sp) },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedTextField(
+                value = dados.carga,
+                onValueChange = { onAlterar(dados.copy(carga = it)) },
+                label = { Text("Carga", fontSize = 10.sp) },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            CampoDescansoFormatado(
+                valor = dados.descanso,
+                onValorChange = { onAlterar(dados.copy(descanso = it)) },
+                modifier = Modifier.weight(1.15f)
+            )
+        }
+        OutlinedTextField(
+            value = dados.nome,
+            onValueChange = { onAlterar(dados.copy(nome = it)) },
+            label = { Text(rotuloNome) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        OutlinedTextField(
+            value = dados.observacoes,
+            onValueChange = { onAlterar(dados.copy(observacoes = it)) },
+            label = { Text("Observações da atividade") },
+            minLines = 2,
+            modifier = Modifier.fillMaxWidth()
+        )
+        OutlinedTextField(
+            value = dados.videoUrl,
+            onValueChange = { url ->
+                onAlterar(
+                    dados.copy(
+                        videoUrl = url,
+                        videoTipo = if (url.isBlank()) "" else if (url.startsWith("/")) "LOCAL" else "LINK"
+                    )
+                )
+            },
+            label = { Text("URL do vídeo (YouTube)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        val urlPreview = dados.videoUrl.ifBlank {
+            CatalogoExerciciosStorage.videoDoCatalogo(context, dados.nome)
+        }
+        if (urlPreview.isNotBlank()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            CardPreviewVideoExercicio(
+                tituloExercicio = dados.nome.ifBlank { titulo },
+                videoUrl = urlPreview,
+                videoTipo = dados.videoTipo.ifBlank {
+                    if (urlPreview.startsWith("/")) "LOCAL" else "LINK"
+                },
+                modifier = Modifier
+                    .width(96.dp)
+                    .height(72.dp),
+                onAbrirPlayer = {
+                    videoPreview = Triple(
+                        dados.nome.ifBlank { titulo },
+                        urlPreview,
+                        dados.videoTipo.ifBlank {
+                            if (urlPreview.startsWith("/")) "LOCAL" else "LINK"
+                        }
+                    )
+                }
+            )
+        }
+    }
+    videoPreview?.let { (tituloVid, urlVid, tipoVid) ->
+        DialogoPlayerVideoExercicio(
+            tituloExercicio = tituloVid,
+            videoUrl = urlVid,
+            videoTipo = tipoVid,
+            onFechar = { videoPreview = null }
+        )
+    }
 }

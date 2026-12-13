@@ -1356,6 +1356,13 @@ class FirestoreSyncService(
             }
             val r5 = sincronizarModelosAnamnese()
             val r6 = sincronizarAnamnesesAtribuidas()
+            // Leva para os treinos os vídeos do catálogo que ainda não estavam neles (para o aluno também ver)
+            try {
+                CatalogoExerciciosStorage.propagarVideosParaTreinos(context)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
             val r7 = sincronizarTreinos()
             val r8 = sincronizarEventosAlunosProfessor(context)
             val r9 = sincronizarNotificacoesLidasProfessor(context)

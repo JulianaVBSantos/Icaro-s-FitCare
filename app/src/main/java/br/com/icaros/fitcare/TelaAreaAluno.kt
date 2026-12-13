@@ -669,6 +669,8 @@ fun TelaAreaAluno(
     var exercicioEditandoCarga by remember(idAluno) { mutableStateOf<ExercicioEntity?>(null) }
     // true quando o diálogo de carga é do 2º exercício (conjugado) de um bi-set / super-set
     var editandoSecundarioCarga by remember(idAluno) { mutableStateOf(false) }
+    // true quando o diálogo de carga é do 3º exercício do tri-set
+    var editandoTerciarioCarga by remember(idAluno) { mutableStateOf(false) }
     var perguntas by remember { mutableStateOf<List<PerguntaAnamneseAtribuidaEntity>>(emptyList()) }
     var respostas by remember { mutableStateOf<Map<Long, String>>(emptyMap()) }
     var carregando by remember { mutableStateOf(false) }
@@ -1661,6 +1663,7 @@ fun TelaAreaAluno(
                                 DialogoExecucaoSeriesExercicio(
                                     exercicio = exExec,
                                     secundario = SubstituicaoExercicio.obterSecundario(exExec.observacoes),
+                                    terciario = SubstituicaoExercicio.obterTerciario(exExec.observacoes),
                                     seriesFeitas = seriesFeitasSessao,
                                     onConcluirExercicio = {
                                         exerciciosConcluidosSessao[exExec.id] = true
@@ -1879,10 +1882,18 @@ fun TelaAreaAluno(
                                     exerciciosSubstituidosAtivos[ex.id] == true && nomeSubstituto.isNotBlank()
                                 val nomeExibidoAluno =
                                     if (usandoSubstituto) nomeSubstituto else ex.nome
-                                val videoExibidoAluno =
-                                    if (usandoSubstituto && videoSubstituto.isNotBlank()) videoSubstituto else ex.videoUrl
+                                val videoExibidoAluno = remember(ex.id, usandoSubstituto, videoSubstituto, ex.videoUrl, ex.nome, nomeExibidoAluno) {
+                                    when {
+                                        usandoSubstituto && videoSubstituto.isNotBlank() -> videoSubstituto
+                                        ex.videoUrl.isNotBlank() -> ex.videoUrl
+                                        else -> CatalogoExerciciosStorage.videoDoCatalogo(context, nomeExibidoAluno)
+                                    }
+                                }
                                 val secEx = remember(ex.observacoes) {
                                     SubstituicaoExercicio.obterSecundario(ex.observacoes)
+                                }
+                                val terEx = remember(ex.observacoes) {
+                                    SubstituicaoExercicio.obterTerciario(ex.observacoes)
                                 }
                                 val descansoExibido = remember(ex.observacoes) {
                                     SubstituicaoExercicio.descansoDe(ex.observacoes)
@@ -1892,11 +1903,17 @@ fun TelaAreaAluno(
                                 }
 
                                 if (secEx != null) {
-                                    // CARD AGRUPADO BI-SET / SUPER-SET COM DOIS QUADRADINHOS LADO A LADO
-                                    val ehBiSet = secEx.tipo == "BISET"
-                                    val corBadge =
-                                        if (ehBiSet) Color(0xFF1B8A5A) else Color(0xFFD97706)
-                                    val rotuloBadge = if (ehBiSet) "Bi-set" else "Super-set"
+                                    // CARD AGRUPADO BI-SET / SUPER-SET (2 quadradinhos) OU TRI-SET (3) LADO A LADO
+                                    val corBadge = when (secEx.tipo) {
+                                        "BISET" -> Color(0xFF1B8A5A)
+                                        "TRISET" -> Color(0xFF7C3AED)
+                                        else -> Color(0xFFD97706)
+                                    }
+                                    val rotuloBadge = when (secEx.tipo) {
+                                        "BISET" -> "Bi-set"
+                                        "TRISET" -> "Tri-set"
+                                        else -> "Super-set"
+                                    }
                                     Card(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -2056,6 +2073,7 @@ fun TelaAreaAluno(
                                                         OutlinedButton(
                                                             onClick = {
                                                                 editandoSecundarioCarga = false
+                                                                editandoTerciarioCarga = false
                                                                 exercicioEditandoCarga = ex
                                                             },
                                                             modifier = Modifier
@@ -2095,23 +2113,23 @@ fun TelaAreaAluno(
                                                                 8.dp
                                                             )
                                                         ) {
-                                                            if (secEx.videoUrl.isNotBlank()) {
+                                                            val videoSec = secEx.videoUrl.ifBlank {
+                                                                CatalogoExerciciosStorage.videoDoCatalogo(context, secEx.nome)
+                                                            }
+                                                            if (videoSec.isNotBlank()) {
                                                                 val tipoVid2 =
                                                                     secEx.videoTipo.ifBlank {
-                                                                        if (secEx.videoUrl.startsWith(
-                                                                                "/"
-                                                                            )
-                                                                        ) "LOCAL" else "LINK"
+                                                                        if (videoSec.startsWith("/")) "LOCAL" else "LINK"
                                                                     }
                                                                 CardPreviewVideoExercicio(
                                                                     tituloExercicio = secEx.nome,
-                                                                    videoUrl = secEx.videoUrl,
+                                                                    videoUrl = videoSec,
                                                                     videoTipo = tipoVid2,
                                                                     modifier = Modifier.size(64.dp),
                                                                     onAbrirPlayer = {
                                                                         videoEmReproducao = Triple(
                                                                             secEx.nome,
-                                                                            secEx.videoUrl,
+                                                                            videoSec,
                                                                             tipoVid2
                                                                         )
                                                                     }
@@ -2159,6 +2177,7 @@ fun TelaAreaAluno(
                                                         OutlinedButton(
                                                             onClick = {
                                                                 editandoSecundarioCarga = true
+                                                                editandoTerciarioCarga = false
                                                                 exercicioEditandoCarga = ex
                                                             },
                                                             modifier = Modifier
@@ -2179,6 +2198,109 @@ fun TelaAreaAluno(
                                                                 "Atualizar carga",
                                                                 fontSize = 11.sp
                                                             )
+                                                        }
+                                                    }
+                                                }
+                                                // Quadrado 3: 3º exercício do Tri-set
+                                                if (terEx != null) {
+                                                    Surface(
+                                                        modifier = Modifier.width(245.dp),
+                                                        shape = RoundedCornerShape(12.dp),
+                                                        color = corCardSecundario
+                                                    ) {
+                                                        Column(
+                                                            modifier = Modifier.padding(12.dp),
+                                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                                        ) {
+                                                            Row(
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                            ) {
+                                                                val videoTer = terEx.videoUrl.ifBlank {
+                                                                    CatalogoExerciciosStorage.videoDoCatalogo(context, terEx.nome)
+                                                                }
+                                                                if (videoTer.isNotBlank()) {
+                                                                    val tipoVid3 = terEx.videoTipo.ifBlank {
+                                                                        if (videoTer.startsWith("/")) "LOCAL" else "LINK"
+                                                                    }
+                                                                    CardPreviewVideoExercicio(
+                                                                        tituloExercicio = terEx.nome,
+                                                                        videoUrl = videoTer,
+                                                                        videoTipo = tipoVid3,
+                                                                        modifier = Modifier.size(64.dp),
+                                                                        onAbrirPlayer = {
+                                                                            videoEmReproducao = Triple(
+                                                                                terEx.nome,
+                                                                                videoTer,
+                                                                                tipoVid3
+                                                                            )
+                                                                        }
+                                                                    )
+                                                                }
+                                                                Column(modifier = Modifier.weight(1f)) {
+                                                                    Text(
+                                                                        text = "3. ${terEx.nome}",
+                                                                        fontSize = 14.sp,
+                                                                        fontWeight = FontWeight.Bold,
+                                                                        color = corTextoPrincipal,
+                                                                        maxLines = 2
+                                                                    )
+                                                                    Text(
+                                                                        text = "${terEx.series} séries • ${terEx.repeticoes}",
+                                                                        fontSize = 12.sp,
+                                                                        color = corTextoSecundario
+                                                                    )
+                                                                    Text(
+                                                                        text = "Carga: ${terEx.carga.ifBlank { "-" }}",
+                                                                        fontSize = 11.sp,
+                                                                        color = corDestaque,
+                                                                        fontWeight = FontWeight.SemiBold
+                                                                    )
+                                                                }
+                                                            }
+                                                            val instrTer = SubstituicaoExercicio
+                                                                .instrucoesDoProfessor(terEx.observacoes)
+                                                            val obsAlunoTer = SubstituicaoExercicio
+                                                                .obsDoAluno(terEx.observacoes)
+                                                            if (instrTer.isNotBlank()) {
+                                                                Text(
+                                                                    text = "Instruções do professor: $instrTer",
+                                                                    fontSize = 11.sp,
+                                                                    color = corTextoSecundario
+                                                                )
+                                                            }
+                                                            if (obsAlunoTer.isNotBlank()) {
+                                                                Text(
+                                                                    text = "Sua observação: $obsAlunoTer",
+                                                                    fontSize = 11.sp,
+                                                                    color = corTextoSecundario
+                                                                )
+                                                            }
+                                                            OutlinedButton(
+                                                                onClick = {
+                                                                    editandoSecundarioCarga = false
+                                                                    editandoTerciarioCarga = true
+                                                                    exercicioEditandoCarga = ex
+                                                                },
+                                                                modifier = Modifier
+                                                                    .fillMaxWidth()
+                                                                    .height(34.dp),
+                                                                contentPadding = PaddingValues(
+                                                                    horizontal = 8.dp,
+                                                                    vertical = 2.dp
+                                                                )
+                                                            ) {
+                                                                Icon(
+                                                                    Icons.Default.Edit,
+                                                                    contentDescription = null,
+                                                                    modifier = Modifier.size(14.dp)
+                                                                )
+                                                                Spacer(Modifier.width(4.dp))
+                                                                Text(
+                                                                    "Atualizar carga",
+                                                                    fontSize = 11.sp
+                                                                )
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -2236,6 +2358,7 @@ fun TelaAreaAluno(
                                                         IconButton(
                                                             onClick = {
                                                                 editandoSecundarioCarga = false
+                                                                editandoTerciarioCarga = false
                                                                 exercicioEditandoCarga = ex
                                                             },
                                                             modifier = Modifier.size(36.dp)
@@ -2355,6 +2478,8 @@ fun TelaAreaAluno(
                                     SubstituicaoExercicio.obsParaEdicao(exAlvo.observacoes)
                                 val secAlvo = if (editandoSecundarioCarga) {
                                     SubstituicaoExercicio.obterSecundario(exAlvo.observacoes)
+                                } else if (editandoTerciarioCarga) {
+                                    SubstituicaoExercicio.obterTerciario(exAlvo.observacoes)
                                 } else null
                                 val nomeAlvoCarga = secAlvo?.nome ?: exAlvo.nome
                                 val descansoPrescrito =
@@ -2368,13 +2493,13 @@ fun TelaAreaAluno(
                                 val obsAlunoInicial =
                                     SubstituicaoExercicio.obsDoAluno(restoSemDescanso)
 
-                                var cargaNova by remember(exAlvo, editandoSecundarioCarga) {
+                                var cargaNova by remember(exAlvo, editandoSecundarioCarga, editandoTerciarioCarga) {
                                     mutableStateOf(
                                         Regex("[0-9]+([.,][0-9]+)?")
                                             .find(secAlvo?.carga ?: exAlvo.carga)?.value.orEmpty()
                                     )
                                 }
-                                var obsAlunoNova by remember(exAlvo, editandoSecundarioCarga) {
+                                var obsAlunoNova by remember(exAlvo, editandoSecundarioCarga, editandoTerciarioCarga) {
                                     mutableStateOf(
                                         obsAlunoInicial
                                     )
@@ -2384,6 +2509,7 @@ fun TelaAreaAluno(
                                     onDismissRequest = {
                                         exercicioEditandoCarga = null
                                         editandoSecundarioCarga = false
+                                        editandoTerciarioCarga = false
                                     },
                                     title = { Text("Registrar carga e observações") },
                                     text = {
@@ -2467,8 +2593,20 @@ fun TelaAreaAluno(
                                                         instrucoesProfessor,
                                                         obsAlunoNova
                                                     )
-                                                val atualizado = if (secAlvo != null) {
-                                                    // 2º exercício do bi-set/super-set: grava dentro da tag [SEC:...]
+                                                val atualizado = if (secAlvo != null && editandoTerciarioCarga) {
+                                                    // 3º exercício do tri-set: grava dentro da tag [TER:...]
+                                                    exAlvo.copy(
+                                                        observacoes = SubstituicaoExercicio.salvarSecundario(
+                                                            exAlvo.observacoes,
+                                                            SubstituicaoExercicio.obterSecundario(exAlvo.observacoes),
+                                                            secAlvo.copy(
+                                                                carga = cargaFormatada,
+                                                                observacoes = textoRecomposto
+                                                            )
+                                                        )
+                                                    )
+                                                } else if (secAlvo != null) {
+                                                    // 2º exercício do bi-set/super-set/tri-set: grava dentro da tag [SEC:...]
                                                     exAlvo.copy(
                                                         observacoes = SubstituicaoExercicio.salvarSecundario(
                                                             exAlvo.observacoes,
@@ -2515,6 +2653,7 @@ fun TelaAreaAluno(
                                                 withContext(Dispatchers.Main) {
                                                     exercicioEditandoCarga = null
                                                     editandoSecundarioCarga = false
+                                                    editandoTerciarioCarga = false
                                                     Toast.makeText(
                                                         context,
                                                         "Carga e observação salvas!",
@@ -2528,6 +2667,7 @@ fun TelaAreaAluno(
                                         TextButton(onClick = {
                                             exercicioEditandoCarga = null
                                             editandoSecundarioCarga = false
+                                            editandoTerciarioCarga = false
                                         }) { Text("Cancelar") }
                                     }
                                 )
@@ -4493,6 +4633,7 @@ private data class ItemExecucaoSeries(
 private fun DialogoExecucaoSeriesExercicio(
     exercicio: ExercicioEntity,
     secundario: DadosExercicioSecundario?,
+    terciario: DadosExercicioSecundario? = null,
     seriesFeitas: androidx.compose.runtime.snapshots.SnapshotStateMap<String, Boolean>,
     onConcluirExercicio: () -> Unit,
     corCartao: Color,
@@ -4508,7 +4649,7 @@ private fun DialogoExecucaoSeriesExercicio(
         String.format(Locale.ROOT, "%02d:%02d", segsDescanso / 60, segsDescanso % 60)
 
     // Exercício principal + (se houver) o conjugado do bi-set / super-set
-    val itens = remember(exercicio.id, exercicio.observacoes) {
+    val itens = remember(exercicio.id, exercicio.observacoes, terciario) {
         buildList {
             add(
                 ItemExecucaoSeries(
@@ -4528,7 +4669,25 @@ private fun DialogoExecucaoSeriesExercicio(
                         series = parsearNumeroSeries(secundario.series),
                         repeticoes = secundario.repeticoes,
                         carga = secundario.carga,
-                        rotulo = if (secundario.tipo == "BISET") "Bi-set" else "Super-set"
+                        rotulo = when (secundario.tipo) {
+                            "BISET" -> "Bi-set"
+                            "TRISET" -> "Tri-set"
+                            else -> "Super-set"
+                        }
+                    )
+                )
+            }
+            if (secundario != null && secundario.tipo == "TRISET" &&
+                terciario != null && terciario.nome.isNotBlank()
+            ) {
+                add(
+                    ItemExecucaoSeries(
+                        chave = "C",
+                        nome = terciario.nome,
+                        series = parsearNumeroSeries(terciario.series),
+                        repeticoes = terciario.repeticoes,
+                        carga = terciario.carga,
+                        rotulo = "Tri-set"
                     )
                 )
             }
@@ -4584,8 +4743,8 @@ private fun DialogoExecucaoSeriesExercicio(
                 Spacer(modifier = Modifier.height(8.dp))
 
                 if (itens.size > 1) {
-                    // BI-SET / SUPER-SET: cada série é uma rodada. Faz a série do 1º exercício e,
-                    // sem pausa, a do 2º; só então descansa (um único timer) e começa a próxima rodada.
+                    // BI-SET / SUPER-SET / TRI-SET: cada série é uma rodada. Faz a série do 1º exercício e,
+                    // sem pausa, a do 2º (e do 3º no tri-set); só então descansa (um único timer) e começa a próxima rodada.
                     val rodadas = itens.maxOf { it.series }
                     Text(
                         text = (itens.getOrNull(1)?.rotulo ?: "Bi-set") +

@@ -1,6 +1,7 @@
 package br.com.icaros.fitcare
 
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
 import br.com.icaros.fitcare.data.RelogioServidor
 import android.content.Context
 import android.net.Uri
@@ -100,7 +101,99 @@ object CatalogoExerciciosStorage {
         }
         marcarCatalogoAlterado(context)
         dispararSyncCatalogoBackground(context)
+        dispararPropagacaoVideosBackground(context)
     }
+
+    /** Vídeo cadastrado no catálogo para o exercício (link do professor ou demonstrativo padrão). Vazio se não houver. */
+    fun videoDoCatalogo(context: Context, nomeExercicio: String): String =
+        if (nomeExercicio.isBlank()) "" else gerarLinkVideoDemonstrativo(context, nomeExercicio)
+
+    /**
+     * Copia o vídeo do catálogo para os exercícios dos treinos que ainda estão sem vídeo
+     * (principal, 2º e 3º exercício de bi-set/super-set/tri-set). Nunca apaga nem troca um vídeo já existente.
+     * Também corrige exercícios com link mas sem o tipo "LINK"/"LOCAL", que por isso não eram enviados ao aluno.
+     * Retorna quantos exercícios foram atualizados.
+     */
+    suspend fun propagarVideosParaTreinos(context: Context): Int =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val professorId = br.com.icaros.fitcare.data.SessaoUsuario.professorId()
+                ?: return@withContext 0
+            var alterados = 0
+            try {
+                val dao = br.com.icaros.fitcare.data.FitCareDatabase.getDatabase(context).treinoDao()
+                val cache = HashMap<String, String>()
+                fun videoPara(nome: String): String =
+                    cache.getOrPut(nome.trim().lowercase()) { videoDoCatalogo(context, nome) }
+                fun tipoDe(url: String) = if (url.startsWith("/")) "LOCAL" else "LINK"
+
+                val treinos = dao.listarTreinosDoProfessor(professorId).first()
+                for (treino in treinos) {
+                    val exercicios = dao.listarExerciciosDoProfessor(treino.id, professorId).first()
+                    for (ex in exercicios) {
+                        var novo = ex
+                        if (ex.videoUrl.isBlank()) {
+                            val url = videoPara(ex.nome)
+                            if (url.isNotBlank()) {
+                                novo = novo.copy(
+                                    videoTipo = tipoDe(url),
+                                    videoUrl = url,
+                                    videoNome = ex.videoNome.ifBlank { "Vídeo demonstrativo" }
+                                )
+                            }
+                        } else if (ex.videoTipo.isBlank()) {
+                            novo = novo.copy(videoTipo = tipoDe(ex.videoUrl))
+                        }
+
+                        // 2º exercício (bi-set / super-set / tri-set)
+                        val sec = SubstituicaoExercicio.obterSecundario(novo.observacoes)
+                        if (sec != null && sec.videoUrl.isBlank()) {
+                            val url = videoPara(sec.nome)
+                            if (url.isNotBlank()) {
+                                novo = novo.copy(
+                                    observacoes = SubstituicaoExercicio.salvarSecundario(
+                                        novo.observacoes,
+                                        sec.copy(
+                                            videoTipo = tipoDe(url),
+                                            videoUrl = url,
+                                            videoNome = sec.videoNome.ifBlank { "Vídeo demonstrativo" }
+                                        ),
+                                        SubstituicaoExercicio.obterTerciario(novo.observacoes)
+                                    )
+                                )
+                            }
+                        }
+                        // 3º exercício (tri-set)
+                        val ter = SubstituicaoExercicio.obterTerciario(novo.observacoes)
+                        val secAtual = SubstituicaoExercicio.obterSecundario(novo.observacoes)
+                        if (ter != null && secAtual != null && ter.videoUrl.isBlank()) {
+                            val url = videoPara(ter.nome)
+                            if (url.isNotBlank()) {
+                                novo = novo.copy(
+                                    observacoes = SubstituicaoExercicio.salvarSecundario(
+                                        novo.observacoes,
+                                        secAtual,
+                                        ter.copy(
+                                            videoTipo = tipoDe(url),
+                                            videoUrl = url,
+                                            videoNome = ter.videoNome.ifBlank { "Vídeo demonstrativo" }
+                                        )
+                                    )
+                                )
+                            }
+                        }
+
+                        if (novo != ex) {
+                            dao.atualizarExercicio(novo)
+                            alterados++
+                        }
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+            alterados
+        }
 
     suspend fun sincronizarCatalogoComFirestore(context: Context): Boolean {
         val db = br.com.icaros.fitcare.data.FitCareDatabase.getDatabase(context)
@@ -1600,6 +1693,20 @@ fun TelaGerenciarExercicios(
                 }
             }
         )
+    }
+}
+
+/** Depois de salvar um vídeo no catálogo, leva o vídeo para os treinos já prescritos e envia aos alunos. */
+private fun dispararPropagacaoVideosBackground(context: Context) {
+    val appCtx = context.applicationContext
+    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+        runCatching {
+            val alterados = CatalogoExerciciosStorage.propagarVideosParaTreinos(appCtx)
+            if (alterados > 0) {
+                val db = br.com.icaros.fitcare.data.FitCareDatabase.getDatabase(appCtx)
+                br.com.icaros.fitcare.data.FirestoreSyncService(db.usuarioDao(), db).sincronizarTreinos()
+            }
+        }
     }
 }
 

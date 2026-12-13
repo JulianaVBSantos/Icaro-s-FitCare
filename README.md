@@ -34,42 +34,22 @@ O **Ícaro's FitCare** é desenvolvido para a plataforma Android utilizando:
 - **Figma:** prototipação inicial das interfaces;
 - **Git e GitHub:** controle de versões e histórico evolutivo do código-fonte.
 
-
-## Novidades da versão 1.2.0
-
-- **Execução e descanso:** ícone compacto de relógio em exercícios simples e rodadas conjugadas (bi-set e super-set), descanso padrão de 00:30 quando vazio ou 00:00, contagem negativa em vermelho com vibração ao zerar e modal final com duração, evolução de carga e atalho para relato de dor.
-- **Cargas e histórico:** registro de carga no segundo item conjugado, filtro pelo identificador real da ficha (evitando misturar fichas homônimas) e busca por nome para exercícios antigos.
-- **Sincronização e alertas:** comparação por horário ajustado ao servidor (RelogioServidor), propagação de exclusões na biblioteca e no catálogo, barra inferior padronizada na biblioteca, aviso de conclusão em segundo plano (AlunoSyncWorker) e limpeza local completa ao recadastrar aluno com o mesmo e-mail.
-- **Segurança e empacotamento:** credenciais via local.properties e BuildConfig, regras fora do Git público, encerramento real no Firebase Auth e backup automático desativado.
-
 ## Desenvolvimento
 
 O projeto foi organizado em quatro sprints, com desenvolvimento incremental e acompanhamento das atividades por meio de quadro Kanban (Trello) e versionamento contínuo no GitHub.
 
 ### Planejamento das sprints e versões
 
-- **Sprint 01 — Estrutura inicial e interfaces**
-
-Concluída. Configuração inicial do projeto mobile com Kotlin e Jetpack Compose, estruturação da navegação e desenvolvimento das primeiras interfaces, incluindo login, dashboard, listagem e perfil do aluno.
-
-- **Sprint 02 — Gerenciamento, persistência local e classificação inicial**
-
-Concluída. Implementação da persistência local com Room e desenvolvimento das funcionalidades de cadastro, consulta, edição e exclusão de alunos, filtros de busca, checklist de condições e restrições físicas, regras iniciais de classificação e gerenciamento básico de treinos e exercícios.
-
-- **Sprint 03 — Inteligência de acompanhamento, acesso multiperfil e arquitetura híbrida**
-
-Concluída. Implementação da Linha do Tempo individual, módulo de anamnese digital, anexação privada de documentos médicos e fotos de comparação, gráficos de evolução, Central de Atenção automatizada, associação de vídeos aos exercícios e periodização hierárquica opcional. O ciclo também antecipou a implementação do sistema de acesso multiperfil (Administrador, Professor e Aluno) e a evolução para a arquitetura híbrida (Room + Firebase Auth, Cloud Firestore e FCM) com otimização de cota e notificações nativas.
-ess
-- **Sprint 04 — Finalização, refinamentos pós-beta (v1.1) e validação integrada**
-
-Concluída. Entrega do fluxo obrigatório de anamnese padrão no primeiro acesso do aluno com reenvio pelo professor, unificação integral do checklist clínico, gerenciamento CRUD completo do catálogo de exercícios com reprodutor interno de vídeos, Biblioteca de Programas de Treino com múltiplas fichas (`A–E`) e backup em nuvem, editor compacto com reordenação fluida, replicação de séries/repetições e substituição de exercícios por categoria, execução de treinos na área do aluno com cronômetro de sessão, rastreamento permanente de cargas numéricas (`kg`), periodização com calendário colorido interativo sincronizado com o aluno, refinamento da Central de Atenção, extensão completa do Tema Dark, mecanismo de atualização obrigatória via Firestore, validação integrada ponta a ponta e geração do pacote instalável APK (`v1.1`).
-
+- **Sprint 01 — Estrutura inicial e interfaces (Concluída):**  base em Kotlin e Jetpack Compose, navegação e telas iniciais (login, dashboard, listagem e perfil do aluno).
+- **Sprint 02 — Gerenciamento, persistência local e classificação inicial (Concluída):** banco Room, CRUD de alunos com filtros e checklist clínico, classificação inicial e gestão básica de treinos/exercícios.
+- **Sprint 03 — Inteligência de acompanhamento, acesso multiperfil e arquitetura híbrida (Concluída):** linha do tempo, anamnese digital, anexos privados, gráficos, Central de Atenção, vídeos, periodização opcional, acesso multiperfil e arquitetura híbrida (Room + Firebase Auth, Firestore e FCM).
+- **Sprint 04 — Finalização, refinamentos pós-beta (v1.1) e validação integrada (Concluída):** anamnese obrigatória no 1º acesso, catálogo CRUD com player, Biblioteca de Programas (A–E), editor compacto, execução de treinos com cronômetro e cargas, calendário de periodização, Tema Dark, atualização obrigatória e APK v1.1.
 - **Versão 1.2.0 (versionCode = 3):** persistência do treino ativo, timer por rodada, carga conjugada, sync por relógio do servidor, avisos em segundo plano e limpeza de histórico no Git.
+- **Versão 1.2.1 (versionCode = 4):** player em tela cheia (16:9 e 9:16 com fallback automático), propagação de vídeos do catálogo para fichas e sincronização com o aluno, e suporte a tri-set.
 
 ## Status do projeto
 
-Versão 1.2.0 concluída para distribuição via APK fora de loja (atualização controlada em configuracao/app com versaoCodigo = 3 e versaoNome = "1.2.0"). Uso acadêmico restrito conforme LICENSE.
-
+Versão 1.2.1 concluída para distribuição via APK fora de loja (atualização controlada em configuracao/app com versaoCodigo = 4 e versaoNome = "1.2.1"). Uso acadêmico restrito conforme LICENSE.
 ## Licença
 
 O **Ícaro's FitCare** é um projeto de uso restrito, desenvolvido no contexto acadêmico e destinado à utilização prevista pelos responsáveis pela solução.
